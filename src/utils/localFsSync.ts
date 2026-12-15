@@ -293,6 +293,29 @@ export async function writeViaLocalBridge(
   }
 }
 
+export async function readViaLocalBridge(
+  dirPath: string,
+  filename: string
+): Promise<{ ok: boolean; exists?: boolean; fullPath?: string; content?: string; error?: string }> {
+  try {
+    const params = new URLSearchParams({ dirPath, filename });
+    const res = await fetch(`/api/local-read?${params.toString()}`, { method: 'GET' });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      exists?: boolean;
+      fullPath?: string;
+      content?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, exists: data.exists, fullPath: data.fullPath, content: data.content };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '無法連線至本機讀取服務' };
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* Real-Time Crash-Recovery Draft (synchronous localStorage mirror)           */
 /* -------------------------------------------------------------------------- */

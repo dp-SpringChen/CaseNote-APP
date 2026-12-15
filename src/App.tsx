@@ -82,6 +82,7 @@ import {
   loadDirectoryHandle,
   loadLiveDraft,
   queryDirectoryPermission,
+  readViaLocalBridge,
   saveLocalBackupSnapshot,
   writeFileToDirectory,
   writeViaLocalBridge,
@@ -198,6 +199,7 @@ export default function App() {
     defaultDataDir: '',
     defaultBackupDir: '',
   });
+  const [bridgeChecked, setBridgeChecked] = useState(false);
   const [lastDataSyncMsg, setLastDataSyncMsg] = useState<string | null>(null);
   const [lastBackupSyncMsg, setLastBackupSyncMsg] = useState<string | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
@@ -209,24 +211,36 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    void checkLocalBridge().then((bridge) => {
-      if (!active || !bridge.available) return;
-      setLocalBridge(bridge);
-      setPreferences((prev) => {
-        const nextData = prev.dataPathHint.trim() ? prev.dataPathHint : bridge.defaultDataDir;
-        const nextBackup = prev.backupPathHint.trim()
-          ? prev.backupPathHint
-          : bridge.defaultBackupDir;
-        if (nextData === prev.dataPathHint && nextBackup === prev.backupPathHint) {
-          return prev;
-        }
-        return {
-          ...prev,
-          dataPathHint: nextData,
-          backupPathHint: nextBackup,
-        };
+    void checkLocalBridge()
+      .then((bridge) => {
+        if (!active || !bridge.available) return;
+        setLocalBridge(bridge);
+        setPreferences((prev) => {
+          const prevData = prev.dataPathHint.trim();
+          const prevBackup = prev.backupPathHint.trim();
+          const isOldDistData = /[\\/]dist[\\/]CaseNoteData$/i.test(prevData);
+          const isOldDistBackup = /[\\/]dist[\\/]CaseNoteBackup$/i.test(prevBackup);
+          const nextData =
+            !prevData || (isOldDistData && bridge.defaultDataDir)
+              ? bridge.defaultDataDir
+              : prev.dataPathHint;
+          const nextBackup =
+            !prevBackup || (isOldDistBackup && bridge.defaultBackupDir)
+              ? bridge.defaultBackupDir
+              : prev.backupPathHint;
+          if (nextData === prev.dataPathHint && nextBackup === prev.backupPathHint) {
+            return prev;
+          }
+          return {
+            ...prev,
+            dataPathHint: nextData,
+            backupPathHint: nextBackup,
+          };
+        });
+      })
+      .finally(() => {
+        if (active) setBridgeChecked(true);
       });
-    });
     return () => {
       active = false;
     };
@@ -345,9 +359,80 @@ export default function App() {
     [mediaByCase, selectedCaseId]
   );
 
+  // Auto-restore from CaseNoteData/casenote-data.json if browser IndexedDB is empty
+  const diskHydrateAttemptedRef = useRef(false);
+  const [diskHydrationDone, setDiskHydrationDone] = useState(false);
+
+  useEffect(() => {
+    if (!workspaceReady || !bridgeChecked) return;
+    if (diskHydrateAttemptedRef.current) return;
+    diskHydrateAttemptedRef.current = true;
+
+    if (!localBridge.available || notebooks.length > 0 || cases.length > 0) {
+      setDiskHydrationDone(true);
+      return;
+    }
+
+    const candidateDirs = Array.from(
+      new Set(
+        [preferences.dataPathHint.trim(), localBridge.defaultDataDir.trim()].filter(Boolean)
+      )
+    );
+    if (candidateDirs.length === 0) {
+      setDiskHydrationDone(true);
+      return;
+    }
+
+    let active = true;
+    const tryHydrateFromDisk = async () => {
+      try {
+        for (const dir of candidateDirs) {
+          const res = await readViaLocalBridge(dir, 'casenote-data.json');
+          if (!res.ok || !res.exists || !res.content) continue;
+          const bundle = parseImportFile('casenote-data.json', res.content);
+          if (bundle.cases.length === 0 && bundle.notebooks.length === 0) continue;
+
+          await importWorkspaceBundle(bundle, {
+            existingNotebooks: [],
+            existingCases: [],
+            fallbackNotebookId: null,
+            skipDuplicateCodes: false,
+          });
+          if (!active) return;
+          await reloadWorkspace();
+          if (!active) return;
+          setRecoveryNotice(
+            `已從本機資料檔自動載入 ${bundle.cases.length} 筆案件（來源：${res.fullPath ?? dir}）`
+          );
+          break;
+        }
+      } catch {
+        // Ignore malformed or unreadable disk file during startup auto-check
+      } finally {
+        if (active) setDiskHydrationDone(true);
+      }
+    };
+
+    void tryHydrateFromDisk();
+    return () => {
+      active = false;
+    };
+  }, [
+    workspaceReady,
+    bridgeChecked,
+    localBridge.available,
+    localBridge.defaultDataDir,
+    notebooks.length,
+    cases.length,
+    preferences.dataPathHint,
+    reloadWorkspace,
+  ]);
+
   // Auto-sync workspace JSON to configured local Data path / bound folder when enabled
   useEffect(() => {
-    if (!workspaceReady || !preferences.autoLocalDataSync) return;
+    if (!workspaceReady || !bridgeChecked || !diskHydrationDone || !preferences.autoLocalDataSync) {
+      return;
+    }
     if (notebooks.length === 0 && cases.length === 0) return;
 
     const dataPath = preferences.dataPathHint.trim();
