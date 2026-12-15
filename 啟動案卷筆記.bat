@@ -11,37 +11,45 @@ echo.
 if exist "dist\index.html" goto :launch_dist
 
 where node >nul 2>nul
-if %errorlevel% neq 0 (
-  echo [提示] 尚未建置 dist\index.html，且目前電腦未安裝 Node.js。
-  echo 請於有 Node.js 環境的電腦執行一次「npm install」與「npm run build」
-  echo 或將建置後的 dist 資料夾整份複製至本機直接雙擊 index.html 使用。
-  echo.
-  pause
-  goto :eof
-)
+if %errorlevel% neq 0 goto :no_node
 
-if not exist "node_modules" (
-  echo [1/2] 首次啟動：正在安裝套件相依模組...
-  call npm install
-  if %errorlevel% neq 0 (
-    echo 套件安裝失敗，請檢查網路或 Node.js 環境。
-    pause
-    goto :eof
-  )
-)
+if exist "node_modules\.bin\vite.cmd" goto :build_dist
 
+echo [1/2] 首次啟動：正在安裝套件相依模組...
+call npm install --legacy-peer-deps --no-audit --no-fund
+if %errorlevel% neq 0 goto :install_fail
+
+:build_dist
 echo [2/2] 正在打包單檔攜帶版 (dist\index.html)...
 call npm run build
-if %errorlevel% neq 0 (
-  echo 建置失敗，請查看上方錯誤訊息。
-  pause
-  goto :eof
-)
+if %errorlevel% neq 0 goto :build_fail
 
 :launch_dist
 echo 正在啟動 案卷筆記 CaseNote...
-if exist "dist\啟動案卷筆記.bat" (
-  call "dist\啟動案卷筆記.bat"
-) else (
-  start "" "%~dp0dist\index.html"
-)
+if exist "dist\啟動案卷筆記.bat" goto :launch_dist_bat
+start "" "%~dp0dist\index.html"
+goto :eof
+
+:launch_dist_bat
+call "%~dp0dist\啟動案卷筆記.bat"
+goto :eof
+
+:no_node
+echo [提示] 尚未建置 dist\index.html，且目前電腦未安裝 Node.js。
+echo 請於有 Node.js 環境的電腦執行一次「啟動案卷筆記.bat」，
+echo 再將產生的 dist 資料夾整份複製，即可於任意電腦直接雙擊 index.html 使用。
+echo.
+pause
+goto :eof
+
+:install_fail
+echo.
+echo [錯誤] 套件安裝失敗，請確認網路連線或 Node.js 版本後再試一次。
+pause
+goto :eof
+
+:build_fail
+echo.
+echo [錯誤] 建置失敗，請查看上方錯誤訊息。
+pause
+goto :eof
