@@ -1,0 +1,342 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile and workspace preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "Verified email address"
+        },
+        "photoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Profile avatar URL"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp"
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "Notebook": {
+      "title": "Notebook",
+      "description": "A notebook container used to organize filed cases.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Notebook title"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Short notebook description"
+        },
+        "color": {
+          "type": "string",
+          "enum": ["slate", "cobalt", "emerald", "amber", "rose"],
+          "description": "Notebook accent identifier"
+        },
+        "sortOrder": {
+          "type": "number",
+          "description": "Display order index"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["ownerId", "name", "description", "color", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "CaseRecord": {
+      "title": "CaseRecord",
+      "description": "A filed case note with subject, handling notes, priority, tags, and archive state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID"
+        },
+        "notebookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent notebook document ID"
+        },
+        "caseCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Human-readable case number or code"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160,
+          "description": "Case subject"
+        },
+        "customerIssue": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 5000,
+          "description": "Customer reported issue or inquiry summary"
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40000,
+          "description": "Case handling notes and body"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "archived"],
+          "description": "Case handling status"
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["normal", "high"],
+          "description": "Normal or priority handling flag"
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 category tags"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        },
+        "archivedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when archived, or null when pending"
+        }
+      },
+      "required": ["ownerId", "notebookId", "caseCode", "title", "content", "status", "priority", "tags", "createdAt", "updatedAt"]
+    },
+    "CaseTask": {
+      "title": "CaseTask",
+      "description": "An actionable follow-up task attached to a filed case.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID"
+        },
+        "caseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent case document ID"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Task description"
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Whether the task is finished"
+        },
+        "sortOrder": {
+          "type": "number",
+          "description": "Display order within the case"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["ownerId", "caseId", "title", "completed", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "CaseLink": {
+      "title": "CaseLink",
+      "description": "An external reference link attached to a filed case.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID"
+        },
+        "caseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent case document ID"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Link label"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 1000,
+          "pattern": "^https?://.+$",
+          "description": "HTTP or HTTPS reference URL"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["ownerId", "caseId", "label", "url", "createdAt", "updatedAt"]
+    },
+    "CaseMedia": {
+      "title": "CaseMedia",
+      "description": "A pasted or linked image attachment belonging to a filed case.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner user UID"
+        },
+        "caseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent case document ID"
+        },
+        "caption": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 140,
+          "description": "Image caption"
+        },
+        "src": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 350000,
+          "description": "Compressed image data URI or HTTPS image URL"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp"
+        }
+      },
+      "required": ["ownerId", "caseId", "caption", "src", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-only user profile document"
+    },
+    "/users/{userId}/notebooks/{notebookId}": {
+      "schema": {
+        "$ref": "#/entities/Notebook"
+      },
+      "description": "User's notebooks"
+    },
+    "/users/{userId}/cases/{caseId}": {
+      "schema": {
+        "$ref": "#/entities/CaseRecord"
+      },
+      "description": "User's filed case notes"
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": {
+        "$ref": "#/entities/CaseTask"
+      },
+      "description": "Tasks attached to user's cases"
+    },
+    "/users/{userId}/caseLinks/{linkId}": {
+      "schema": {
+        "$ref": "#/entities/CaseLink"
+      },
+      "description": "Reference URLs attached to user's cases"
+    },
+    "/users/{userId}/caseMedia/{mediaId}": {
+      "schema": {
+        "$ref": "#/entities/CaseMedia"
+      },
+      "description": "Images pasted or linked to user's cases"
+    }
+  }
+}

@@ -1,0 +1,301 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Global Helpers
+    // ---------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn() &&
+        request.auth.uid == userId &&
+        request.auth.token.email_verified == true;
+    }
+
+    // ---------------------------------------------------------
+    // Validation Blueprints
+    // ---------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotebook(data, userId) {
+      return data.keys().hasAll(['ownerId', 'name', 'description', 'color', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'name', 'description', 'color', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.description is string && data.description.size() <= 200 &&
+        data.color in ['slate', 'cobalt', 'emerald', 'amber', 'rose'] &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 1000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTagList(tags) {
+      return tags is list &&
+        tags.size() <= 10 &&
+        (tags.size() == 0 || (tags[0] is string && tags[0].size() >= 1 && tags[0].size() <= 32)) &&
+        (tags.size() <= 1 || (tags[1] is string && tags[1].size() >= 1 && tags[1].size() <= 32)) &&
+        (tags.size() <= 2 || (tags[2] is string && tags[2].size() >= 1 && tags[2].size() <= 32)) &&
+        (tags.size() <= 3 || (tags[3] is string && tags[3].size() >= 1 && tags[3].size() <= 32)) &&
+        (tags.size() <= 4 || (tags[4] is string && tags[4].size() >= 1 && tags[4].size() <= 32)) &&
+        (tags.size() <= 5 || (tags[5] is string && tags[5].size() >= 1 && tags[5].size() <= 32)) &&
+        (tags.size() <= 6 || (tags[6] is string && tags[6].size() >= 1 && tags[6].size() <= 32)) &&
+        (tags.size() <= 7 || (tags[7] is string && tags[7].size() >= 1 && tags[7].size() <= 32)) &&
+        (tags.size() <= 8 || (tags[8] is string && tags[8].size() >= 1 && tags[8].size() <= 32)) &&
+        (tags.size() <= 9 || (tags[9] is string && tags[9].size() >= 1 && tags[9].size() <= 32));
+    }
+
+    function isValidCaseRecord(data, userId) {
+      return data.keys().hasAll(['ownerId', 'notebookId', 'caseCode', 'title', 'content', 'status', 'priority', 'tags', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'notebookId', 'caseCode', 'title', 'customerIssue', 'content', 'status', 'priority', 'tags', 'createdAt', 'updatedAt', 'archivedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        isValidId(data.notebookId) &&
+        data.caseCode is string && data.caseCode.size() >= 1 && data.caseCode.size() <= 32 &&
+        data.title is string && data.title.size() <= 160 &&
+        (!('customerIssue' in data) || (data.customerIssue is string && data.customerIssue.size() <= 5000)) &&
+        data.content is string && data.content.size() <= 40000 &&
+        data.status in ['pending', 'archived'] &&
+        data.priority in ['normal', 'high'] &&
+        isValidTagList(data.tags) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (!('archivedAt' in data) || data.archivedAt == null || data.archivedAt is timestamp);
+    }
+
+    function isValidCaseTask(data, userId) {
+      return data.keys().hasAll(['ownerId', 'caseId', 'title', 'completed', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'caseId', 'title', 'completed', 'sortOrder', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        isValidId(data.caseId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.completed is bool &&
+        data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCaseLink(data, userId) {
+      return data.keys().hasAll(['ownerId', 'caseId', 'label', 'url', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'caseId', 'label', 'url', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        isValidId(data.caseId) &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 120 &&
+        data.url is string && data.url.size() >= 8 && data.url.size() <= 1000 &&
+        data.url.matches('^https?://.+$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCaseMedia(data, userId) {
+      return data.keys().hasAll(['ownerId', 'caseId', 'caption', 'src', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'caseId', 'caption', 'src', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId &&
+        isValidId(data.caseId) &&
+        data.caption is string && data.caption.size() <= 140 &&
+        data.src is string && data.src.size() >= 8 && data.src.size() <= 350000 &&
+        (data.src.matches('^https?://.+$') || data.src.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ---------------------------------------------------------
+    // User Root & Subcollections
+    // ---------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) &&
+        isVerifiedOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isVerifiedOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      // Notebooks
+      match /notebooks/{notebookId} {
+        allow get: if isValidId(userId) && isValidId(notebookId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId);
+        allow create: if isValidId(userId) && isValidId(notebookId) &&
+          isVerifiedOwner(userId) &&
+          isValidNotebook(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(notebookId) &&
+          isVerifiedOwner(userId) &&
+          isValidNotebook(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'color', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(notebookId) && isVerifiedOwner(userId);
+      }
+
+      // Cases
+      match /cases/{caseId} {
+        allow get: if isValidId(userId) && isValidId(caseId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId);
+        allow create: if isValidId(userId) && isValidId(caseId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseRecord(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId)/notebooks/$(incoming().notebookId));
+        allow update: if isValidId(userId) && isValidId(caseId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseRecord(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Edit content/subject/customerIssue/caseCode/tags while pending
+            (
+              existing().status == 'pending' &&
+              incoming().status == 'pending' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'customerIssue', 'content', 'caseCode', 'tags', 'priority', 'updatedAt'])
+            ) ||
+            // Action: Move to another existing notebook while pending
+            (
+              existing().status == 'pending' &&
+              incoming().status == 'pending' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['notebookId', 'updatedAt']) &&
+              exists(/databases/$(database)/documents/users/$(userId)/notebooks/$(incoming().notebookId))
+            ) ||
+            // Action: Toggle priority while pending
+            (
+              existing().status == 'pending' &&
+              incoming().status == 'pending' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['priority', 'updatedAt'])
+            ) ||
+            // Action: Archive pending case
+            (
+              existing().status == 'pending' &&
+              incoming().status == 'archived' &&
+              incoming().archivedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'archivedAt', 'updatedAt'])
+            ) ||
+            // Action: Reopen archived case
+            (
+              existing().status == 'archived' &&
+              incoming().status == 'pending' &&
+              (!('archivedAt' in incoming()) || incoming().archivedAt == null) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'archivedAt', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(caseId) && isVerifiedOwner(userId);
+      }
+
+      // Tasks
+      match /tasks/{taskId} {
+        allow get: if isValidId(userId) && isValidId(taskId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId);
+        allow create: if isValidId(userId) && isValidId(taskId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseTask(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId)/cases/$(incoming().caseId));
+        allow update: if isValidId(userId) && isValidId(taskId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseTask(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action: Edit title or toggle completed
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'completed', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+            // Action: Reorder within case
+            incoming().diff(existing()).affectedKeys().hasOnly(['sortOrder', 'updatedAt']) ||
+            // Action: Move task to another existing case
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['caseId', 'sortOrder', 'updatedAt']) &&
+              exists(/databases/$(database)/documents/users/$(userId)/cases/$(incoming().caseId))
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(taskId) && isVerifiedOwner(userId);
+      }
+
+      // Case Reference Links
+      match /caseLinks/{linkId} {
+        allow get: if isValidId(userId) && isValidId(linkId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId);
+        allow create: if isValidId(userId) && isValidId(linkId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseLink(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId)/cases/$(incoming().caseId));
+        allow update: if isValidId(userId) && isValidId(linkId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseLink(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().caseId == existing().caseId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'url', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(linkId) && isVerifiedOwner(userId);
+      }
+
+      // Case Media (Images)
+      match /caseMedia/{mediaId} {
+        allow get: if isValidId(userId) && isValidId(mediaId) && isVerifiedOwner(userId);
+        allow list: if isValidId(userId) && isVerifiedOwner(userId);
+        allow create: if isValidId(userId) && isValidId(mediaId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseMedia(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/users/$(userId)/cases/$(incoming().caseId));
+        allow update: if isValidId(userId) && isValidId(mediaId) &&
+          isVerifiedOwner(userId) &&
+          isValidCaseMedia(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().caseId == existing().caseId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(mediaId) && isVerifiedOwner(userId);
+      }
+    }
+  }
+}

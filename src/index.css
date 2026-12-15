@@ -1,0 +1,182 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans TC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Noto Serif TC", Georgia, serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root {
+  --cn-bg: #f8fafc;
+  --cn-surface: #ffffff;
+  --cn-surface-alt: #f8fafc;
+  --cn-surface-hover: #f1f5f9;
+  --cn-border: #e2e8f0;
+  --cn-text: #0f172a;
+  --cn-text-secondary: #475569;
+  --cn-text-muted: #64748b;
+
+  --cn-accent: #1d4ed8;
+  --cn-accent-hover: #1e40af;
+  --cn-accent-soft: #eff6ff;
+  --cn-accent-soft-text: #1e40af;
+
+  --cn-editor-font: var(--font-sans);
+  --cn-editor-size: 15px;
+  --cn-editor-leading: 1.65;
+}
+
+:root[data-theme="paper"] {
+  --cn-bg: #f4efe6;
+  --cn-surface: #fcfaf5;
+  --cn-surface-alt: #f5f0e7;
+  --cn-surface-hover: #ece5d8;
+  --cn-border: #e2dacb;
+  --cn-text: #1f2421;
+  --cn-text-secondary: #4b504c;
+  --cn-text-muted: #6e736f;
+}
+
+:root[data-theme="forest"] {
+  --cn-bg: #eef3ef;
+  --cn-surface: #f8fbf9;
+  --cn-surface-alt: #eff4f0;
+  --cn-surface-hover: #e3ece5;
+  --cn-border: #d5e0d7;
+  --cn-text: #14221a;
+  --cn-text-secondary: #3c4f43;
+  --cn-text-muted: #5c7063;
+}
+
+:root[data-theme="dark"] {
+  --cn-bg: #0b1120;
+  --cn-surface: #111827;
+  --cn-surface-alt: #0f172a;
+  --cn-surface-hover: #1e293b;
+  --cn-border: #1e293b;
+  --cn-text: #f1f5f9;
+  --cn-text-secondary: #cbd5e1;
+  --cn-text-muted: #94a3b8;
+  --cn-accent-soft: rgba(37, 99, 235, 0.18);
+  --cn-accent-soft-text: #93c5fd;
+}
+
+:root[data-accent="cobalt"] {
+  --cn-accent: #1d4ed8;
+  --cn-accent-hover: #1e40af;
+  --cn-accent-soft: #eff6ff;
+  --cn-accent-soft-text: #1e40af;
+}
+:root[data-theme="dark"][data-accent="cobalt"] {
+  --cn-accent: #3b82f6;
+  --cn-accent-hover: #2563eb;
+  --cn-accent-soft: rgba(59, 130, 246, 0.18);
+  --cn-accent-soft-text: #93c5fd;
+}
+
+:root[data-accent="emerald"] {
+  --cn-accent: #047857;
+  --cn-accent-hover: #065f46;
+  --cn-accent-soft: #ecfdf5;
+  --cn-accent-soft-text: #065f46;
+}
+:root[data-theme="dark"][data-accent="emerald"] {
+  --cn-accent: #10b981;
+  --cn-accent-hover: #059669;
+  --cn-accent-soft: rgba(16, 185, 129, 0.18);
+  --cn-accent-soft-text: #6ee7b7;
+}
+
+:root[data-accent="amber"] {
+  --cn-accent: #b45309;
+  --cn-accent-hover: #92400e;
+  --cn-accent-soft: #fffbeb;
+  --cn-accent-soft-text: #92400e;
+}
+:root[data-theme="dark"][data-accent="amber"] {
+  --cn-accent: #f59e0b;
+  --cn-accent-hover: #d97706;
+  --cn-accent-soft: rgba(245, 158, 11, 0.18);
+  --cn-accent-soft-text: #fcd34d;
+}
+
+:root[data-accent="indigo"] {
+  --cn-accent: #4338ca;
+  --cn-accent-hover: #3730a3;
+  --cn-accent-soft: #eef2ff;
+  --cn-accent-soft-text: #3730a3;
+}
+:root[data-theme="dark"][data-accent="indigo"] {
+  --cn-accent: #6366f1;
+  --cn-accent-hover: #4f46e5;
+  --cn-accent-soft: rgba(99, 102, 241, 0.2);
+  --cn-accent-soft-text: #a5b4fc;
+}
+
+:root[data-accent="slate"] {
+  --cn-accent: #1e293b;
+  --cn-accent-hover: #0f172a;
+  --cn-accent-soft: #f1f5f9;
+  --cn-accent-soft-text: #0f172a;
+}
+:root[data-theme="dark"][data-accent="slate"] {
+  --cn-accent: #475569;
+  --cn-accent-hover: #64748b;
+  --cn-accent-soft: rgba(148, 163, 184, 0.18);
+  --cn-accent-soft-text: #e2e8f0;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--cn-bg);
+    color: var(--cn-text);
+    font-family: var(--cn-editor-font);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+/* Semantic surface & accent helpers for theme consistency */
+.cn-bg { background-color: var(--cn-bg); }
+.cn-surface { background-color: var(--cn-surface); }
+.cn-surface-alt { background-color: var(--cn-surface-alt); }
+.cn-border { border-color: var(--cn-border); }
+.cn-text { color: var(--cn-text); }
+.cn-text-secondary { color: var(--cn-text-secondary); }
+.cn-text-muted { color: var(--cn-text-muted); }
+.cn-accent-bg { background-color: var(--cn-accent); }
+.cn-accent-bg:hover { background-color: var(--cn-accent-hover); }
+.cn-accent-soft { background-color: var(--cn-accent-soft); color: var(--cn-accent-soft-text); }
+.cn-accent-text { color: var(--cn-accent); }
+.cn-editor-prose {
+  font-family: var(--cn-editor-font);
+  font-size: var(--cn-editor-size);
+  line-height: var(--cn-editor-leading);
+}
+
+/* Subtle refined scrollbars for multi-pane workspace */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 3px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #334155;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}

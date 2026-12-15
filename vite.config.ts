@@ -1,0 +1,243 @@
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import fs from 'fs';
+import path from 'path';
+import { defineConfig } from 'vite';
+
+function createPortableServerJs(htmlRelativePath: string): string {
+  const defaultEntry = '/' + htmlRelativePath.replace(/\\/g, '/');
+  return [
+    "const http = require('http');",
+    "const fs = require('fs');",
+    "const path = require('path');",
+    "const cp = require('child_process');",
+    '',
+    'const root = __dirname;',
+    `const defaultEntry = ${JSON.stringify(defaultEntry)};`,
+    'const mime = {',
+    "  '.html': 'text/html; charset=utf-8',",
+    "  '.js': 'application/javascript; charset=utf-8',",
+    "  '.css': 'text/css; charset=utf-8',",
+    "  '.json': 'application/json; charset=utf-8',",
+    "  '.png': 'image/png',",
+    "  '.jpg': 'image/jpeg',",
+    "  '.svg': 'image/svg+xml',",
+    '};',
+    '',
+    'const server = http.createServer((req, res) => {',
+    "  let reqPath = (req.url || '/').split('?')[0];",
+    "  if (reqPath === '/') reqPath = defaultEntry;",
+    '  let filePath;',
+    '  try {',
+    '    filePath = path.resolve(root, "." + decodeURIComponent(reqPath));',
+    '  } catch {',
+    '    res.writeHead(400);',
+    "    return res.end('Bad request');",
+    '  }',
+    '  if (!filePath.startsWith(root) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {',
+    '    res.writeHead(404);',
+    "    return res.end('Not found');",
+    '  }',
+    "  const ext = path.extname(filePath).toLowerCase();",
+    "  res.writeHead(200, { 'Content-Type': mime[ext] || 'application/octet-stream' });",
+    '  fs.createReadStream(filePath).pipe(res);',
+    '});',
+    '',
+    "server.listen(0, '127.0.0.1', () => {",
+    '  const addr = server.address();',
+    "  const url = 'http://127.0.0.1:' + addr.port + '/';",
+    "  console.log('CaseNote portable server running at ' + url);",
+    "  console.log('Close this window when you finish using the app.');",
+    '  if (process.platform === "win32") {',
+    '    cp.exec(\'start "" "\' + url + \'"\');',
+    '  }',
+    '});',
+    '',
+  ].join('\r\n');
+}
+
+function createPortableLauncherBat(htmlRelativePath: string): string {
+  const cleanHtml = htmlRelativePath.replace(/\\/g, '/');
+  return [
+    '@echo off',
+    'chcp 65001 >nul',
+    'setlocal',
+    'cd /d "%~dp0"',
+    'echo ==========================================',
+    'echo   案卷筆記 CaseNote - 桌機免登入攜帶版',
+    'echo ==========================================',
+    'echo.',
+    'where node >nul 2>nul',
+    'if %errorlevel% equ 0 goto :use_node',
+    'where py >nul 2>nul',
+    'if %errorlevel% equ 0 goto :use_py',
+    'goto :open_file',
+    '',
+    ':use_node',
+    'echo [本機模式] 以 Node.js 啟動攜帶伺服器（支援綁定本機資料與備份資料夾）...',
+    'start "" node "%~dp0local-server.cjs"',
+    'goto :eof',
+    '',
+    ':use_py',
+    'echo [本機模式] 以 Python 啟動攜帶伺服器（支援綁定本機資料與備份資料夾）...',
+    'start "" cmd /c "py -m http.server 3791 --bind 127.0.0.1"',
+    'timeout /t 1 >nul',
+    `start "" "http://127.0.0.1:3791/${cleanHtml}"`,
+    'goto :eof',
+    '',
+    ':open_file',
+    'echo [離線單檔模式] 直接以預設瀏覽器開啟 index.html...',
+    `start "" "%~dp0${htmlRelativePath}"`,
+    '',
+  ].join('\r\n');
+}
+
+function createPortableReadme(): string {
+  return [
+    '案卷筆記 CaseNote — 桌機免登入攜帶版使用說明',
+    '==========================================',
+    '',
+    '1. 最快開啟方式（不需安裝任何環境、免帳密登入）：',
+    '   直接雙擊本資料夾內的「index.html」，即可於瀏覽器離線開啟使用。',
+    '',
+    '2. 進階開啟方式（啟用本機資料夾自動同步）：',
+    '   若電腦有安裝 Node.js 或 Python，雙擊「啟動案卷筆記.bat」會在本機啟動',
+    '   http://127.0.0.1 攜帶伺服器，即可於「設定 -> 本機資料與備份路徑」綁定',
+    '   電腦上的「資料」與「備份」資料夾進行自動寫入。',
+    '',
+    '3. 跨電腦攜帶資料：',
+    '   可在「設定 -> 本機資料與備份路徑」點擊「打包工作區資料 (.zip)」，',
+    '   將所有案件、記事本、任務、連結與附圖打包帶走，於另一台電腦點擊頂部',
+    '   「匯入」即可完整還原。',
+    '',
+  ].join('\r\n');
+}
+
+function extractAttr(tag: string, attrName: string): string | null {
+  const match = new RegExp(`\\b${attrName}=["']([^"']+)["']`, 'i').exec(tag);
+  return match ? match[1] : null;
+}
+
+export default defineConfig(() => {
+  return {
+    base: './',
+    build: {
+      cssCodeSplit: false,
+      assetsInlineLimit: 100_000_000,
+    },
+    plugins: [
+      react(),
+      tailwindcss(),
+      // Copies src/assets into dist/ so root-relative URLs like
+      // "/src/assets/images/..." (e.g. generate_image output) still resolve
+      // in production builds. Do not remove.
+      {
+        name: 'copy-unbundled-src-assets',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(__dirname, 'dist');
+          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distAssets = path.resolve(distDir, 'src/assets');
+          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
+            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
+          }
+        },
+      },
+      // Packages dist/index.html as a self-contained single-file portable HTML
+      // (inlining built CSS & JS so double-clicking via file:// works without CORS errors)
+      {
+        name: 'portable-singlefile-packager',
+        apply: 'build',
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const distDir = path.resolve(__dirname, 'dist');
+          const htmlPath = path.join(distDir, 'index.html');
+          if (!fs.existsSync(htmlPath)) return;
+
+          let html = fs.readFileSync(htmlPath, 'utf-8');
+          const filesToRemove = new Set<string>();
+
+          // Inline local stylesheets (attribute-order independent)
+          html = html.replace(/<link\b[^>]*>/gi, (fullTag) => {
+            const rel = extractAttr(fullTag, 'rel');
+            if (!rel) return fullTag;
+            if (rel.toLowerCase() === 'modulepreload') {
+              return '';
+            }
+            if (rel.toLowerCase() === 'stylesheet') {
+              const href = extractAttr(fullTag, 'href');
+              if (href && !/^https?:\/\//i.test(href)) {
+                const cleanPath = href.replace(/^\.\//, '').replace(/^\//, '');
+                const target = path.join(distDir, cleanPath);
+                if (fs.existsSync(target)) {
+                  const css = fs.readFileSync(target, 'utf-8');
+                  filesToRemove.add(target);
+                  return `<style>${css}</style>`;
+                }
+              }
+            }
+            return fullTag;
+          });
+
+          // Inline local module scripts (attribute-order independent)
+          html = html.replace(/<script\b[^>]*><\/script>/gi, (fullTag) => {
+            const type = extractAttr(fullTag, 'type');
+            const src = extractAttr(fullTag, 'src');
+            if (type?.toLowerCase() === 'module' && src && !/^https?:\/\//i.test(src)) {
+              const cleanPath = src.replace(/^\.\//, '').replace(/^\//, '');
+              const target = path.join(distDir, cleanPath);
+              if (fs.existsSync(target)) {
+                const js = fs.readFileSync(target, 'utf-8').replace(/<\/script>/gi, '<\\/script>');
+                filesToRemove.add(target);
+                return `<script type="module">${js}</script>`;
+              }
+            }
+            return fullTag;
+          });
+
+          fs.writeFileSync(htmlPath, html, 'utf-8');
+
+          for (const f of filesToRemove) {
+            if (fs.existsSync(f)) fs.unlinkSync(f);
+          }
+
+          const assetsDir = path.join(distDir, 'assets');
+          if (fs.existsSync(assetsDir) && fs.readdirSync(assetsDir).length === 0) {
+            fs.rmdirSync(assetsDir);
+          }
+
+          fs.writeFileSync(
+            path.join(distDir, 'local-server.cjs'),
+            createPortableServerJs('index.html'),
+            'utf-8'
+          );
+          fs.writeFileSync(
+            path.join(distDir, '啟動案卷筆記.bat'),
+            createPortableLauncherBat('index.html'),
+            'utf-8'
+          );
+          fs.writeFileSync(
+            path.join(distDir, '使用說明.txt'),
+            createPortableReadme(),
+            'utf-8'
+          );
+        },
+      },
+    ],
+    resolve: {
+      alias: {
+        '@': path.resolve(__dirname, '.'),
+      },
+    },
+    server: {
+      // HMR is disabled in AI Studio via DISABLE_HMR env var.
+      // Do not modify—file watching is disabled to prevent flickering during agent edits.
+      hmr: process.env.DISABLE_HMR !== 'true',
+      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
+      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+    },
+  };
+});

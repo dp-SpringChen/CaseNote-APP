@@ -1,0 +1,6 @@
+{
+  "name": "案卷筆記 CaseNote",
+  "description": "簡潔明朗的立案案件筆記與任務管理系統，支援多記事本分類、重點處理標記、狀態歸檔、圖片貼上、連結與匯出功能。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
