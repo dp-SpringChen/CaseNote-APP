@@ -28,6 +28,7 @@ interface SidebarProps {
     priority: number;
     archived: number;
     all: number;
+    trash: number;
     byNotebook: Record<string, number>;
   };
   onNewNotebook: () => void;
@@ -69,11 +70,20 @@ export function Sidebar({
     count: number;
     icon: typeof Inbox;
     accent?: string;
+    dividerBefore?: boolean;
   }[] = [
     { id: 'pending', label: '未處理案件', count: counts.pending, icon: Inbox },
     { id: 'priority', label: '重點處理', count: counts.priority, icon: Flame, accent: 'text-amber-700' },
     { id: 'archived', label: '已歸檔案件', count: counts.archived, icon: Archive },
     { id: 'all', label: '全部案件', count: counts.all, icon: Layers },
+    {
+      id: 'trash',
+      label: '回收桶',
+      count: counts.trash,
+      icon: Trash2,
+      accent: 'text-rose-600 dark:text-rose-400',
+      dividerBefore: true,
+    },
   ];
 
   const content = (
@@ -115,35 +125,47 @@ export function Sidebar({
               const Icon = item.icon;
               const active = viewMode === item.id;
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    onSelectViewMode(item.id);
-                    onCloseMobile();
-                  }}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-sm transition-colors cursor-pointer ${
-                    active
-                      ? 'cn-accent-soft font-semibold'
-                      : 'cn-text-secondary hover:bg-slate-200/50 dark:hover:bg-slate-800/70 font-medium'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon
-                      className={`w-4 h-4 shrink-0 ${
-                        active ? 'cn-accent-text' : item.accent ?? 'cn-text-muted'
-                      }`}
-                    />
-                    <span className="truncate whitespace-nowrap">{item.label}</span>
-                  </span>
-                  <span
-                    className={`font-mono tabular-nums text-xs ml-2 shrink-0 ${
-                      active ? 'cn-accent-text' : 'cn-text-muted'
+                <div key={item.id}>
+                  {item.dividerBefore && <div className="my-1.5 border-t cn-border" />}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectViewMode(item.id);
+                      onCloseMobile();
+                    }}
+                    className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-sm transition-colors cursor-pointer ${
+                      active
+                        ? item.id === 'trash'
+                          ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 font-semibold'
+                          : 'cn-accent-soft font-semibold'
+                        : 'cn-text-secondary hover:bg-slate-200/50 dark:hover:bg-slate-800/70 font-medium'
                     }`}
                   >
-                    {item.count}
-                  </span>
-                </button>
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Icon
+                        className={`w-4 h-4 shrink-0 ${
+                          active
+                            ? item.id === 'trash'
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'cn-accent-text'
+                            : item.accent ?? 'cn-text-muted'
+                        }`}
+                      />
+                      <span className="truncate whitespace-nowrap">{item.label}</span>
+                    </span>
+                    <span
+                      className={`font-mono tabular-nums text-xs ml-2 shrink-0 ${
+                        active
+                          ? item.id === 'trash'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'cn-accent-text'
+                          : 'cn-text-muted'
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  </button>
+                </div>
               );
             })}
           </nav>

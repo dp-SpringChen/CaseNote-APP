@@ -178,7 +178,17 @@ export async function deleteNotebookAndHandleCases(
 
     const deletedCaseIds = new Set<string>();
     for (const c of affectedCases) {
-      if (targetNotebookId) {
+      if (targetNotebookId === '__trash__') {
+        if (c.status !== 'trashed') {
+          caseStore.put({
+            ...c,
+            status: 'trashed',
+            previousStatus: c.status === 'archived' ? 'archived' : 'pending',
+            deletedAt: now,
+            updatedAt: now,
+          });
+        }
+      } else if (targetNotebookId) {
         caseStore.put({ ...c, notebookId: targetNotebookId, updatedAt: now });
       } else {
         deletedCaseIds.add(c.id);
@@ -308,6 +318,91 @@ export async function reopenCase(caseId: string): Promise<void> {
     archivedAt: null,
     updatedAt: Date.now(),
   });
+}
+
+export async function moveCaseToTrash(caseId: string): Promise<void> {
+  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
+  if (!existing || existing.status === 'trashed') return;
+  const now = Date.now();
+  await putRecord(STORES.cases, {
+    ...existing,
+    status: 'trashed',
+    previousStatus: existing.status === 'archived' ? 'archived' : 'pending',
+    deletedAt: now,
+    updatedAt: now,
+  });
+}
+
+export async function restoreCaseFromTrash(caseId: string): Promise<void> {
+  const db = await openWorkspaceDb();
+  const [existing, allNotebooks] = await Promise.all([
+    getRecord<CaseRecord>(STORES.cases, caseId),
+    getAllFromStore<Notebook>(db, STORES.notebooks),
+  ]);
+  if (!existing || existing.status !== 'trashed') return;
+
+  let targetNotebookId = existing.notebookId;
+  const nbExists = allNotebooks.some((n) => n.id === targetNotebookId);
+  if (!nbExists) {
+    if (allNotebooks.length > 0) {
+      allNotebooks.sort((a, b) => a.sortOrder - b.sortOrder);
+      targetNotebookId = allNotebooks[0].id;
+    } else {
+      const fallbackNb = await createNotebook({
+        name: '預設記事本',
+        description: '還原案件時自動建立的記事本',
+        color: 'cobalt',
+        sortOrder: 1,
+      });
+      targetNotebookId = fallbackNb.id;
+    }
+  }
+
+  const restoredStatus = existing.previousStatus === 'archived' ? 'archived' : 'pending';
+  await putRecord(STORES.cases, {
+    ...existing,
+    notebookId: targetNotebookId,
+    status: restoredStatus,
+    deletedAt: null,
+    previousStatus: undefined,
+    updatedAt: Date.now(),
+  });
+}
+
+export async function emptyTrashCascade(): Promise<number> {
+  const db = await openWorkspaceDb();
+  const [allCases, allTasks, allLinks, allMedia] = await Promise.all([
+    getAllFromStore<CaseRecord>(db, STORES.cases),
+    getAllFromStore<CaseTask>(db, STORES.tasks),
+    getAllFromStore<CaseLink>(db, STORES.caseLinks),
+    getAllFromStore<CaseMedia>(db, STORES.caseMedia),
+  ]);
+
+  const trashedIds = new Set(allCases.filter((c) => c.status === 'trashed').map((c) => c.id));
+  if (trashedIds.size === 0) return 0;
+
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(
+      [STORES.cases, STORES.tasks, STORES.caseLinks, STORES.caseMedia],
+      'readwrite'
+    );
+    for (const id of trashedIds) {
+      tx.objectStore(STORES.cases).delete(id);
+    }
+    for (const t of allTasks) {
+      if (trashedIds.has(t.caseId)) tx.objectStore(STORES.tasks).delete(t.id);
+    }
+    for (const l of allLinks) {
+      if (trashedIds.has(l.caseId)) tx.objectStore(STORES.caseLinks).delete(l.id);
+    }
+    for (const m of allMedia) {
+      if (trashedIds.has(m.caseId)) tx.objectStore(STORES.caseMedia).delete(m.id);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+
+  return trashedIds.size;
 }
 
 export async function deleteCaseCascade(caseId: string): Promise<void> {
@@ -715,6 +810,7 @@ export async function importWorkspaceBundle(
       createdAt: now,
       updatedAt: now,
       archivedAt: c.status === 'archived' ? now : null,
+      deletedAt: c.status === 'trashed' ? now : null,
     });
     existingCodes.add(c.caseCode.trim().toLowerCase());
 

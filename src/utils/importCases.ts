@@ -61,6 +61,7 @@ function normalizeColor(c: unknown): NotebookColor {
 
 function normalizeStatus(s: unknown): CaseStatus {
   if (s === 'archived' || s === '已歸檔') return 'archived';
+  if (s === 'trashed' || s === '回收桶' || s === '已刪除') return 'trashed';
   return 'pending';
 }
 

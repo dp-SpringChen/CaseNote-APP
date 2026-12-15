@@ -1,7 +1,7 @@
 export type NotebookColor = 'slate' | 'cobalt' | 'emerald' | 'amber' | 'rose';
-export type CaseStatus = 'pending' | 'archived';
+export type CaseStatus = 'pending' | 'archived' | 'trashed';
 export type CasePriority = 'normal' | 'high';
-export type ViewMode = 'pending' | 'priority' | 'archived' | 'all';
+export type ViewMode = 'pending' | 'priority' | 'archived' | 'all' | 'trash';
 export type SortMode = 'updatedDesc' | 'priorityFirst' | 'createdDesc';
 
 export type LocalTimestamp =
@@ -51,6 +51,8 @@ export interface CaseRecord {
   createdAt: LocalTimestamp;
   updatedAt: LocalTimestamp;
   archivedAt: LocalTimestamp;
+  deletedAt?: LocalTimestamp;
+  previousStatus?: 'pending' | 'archived';
 }
 
 export interface CaseTask {

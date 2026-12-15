@@ -48,7 +48,8 @@ export function buildCaseMarkdown(
   return cases
     .map((c) => {
       const nbName = nbMap.get(c.notebookId) ?? '未分類記事本';
-      const statusText = c.status === 'archived' ? '已歸檔' : '未處理';
+      const statusText =
+        c.status === 'archived' ? '已歸檔' : c.status === 'trashed' ? '回收桶' : '未處理';
       const priorityText = c.priority === 'high' ? '重點處理' : '一般處理';
       const tagsText = c.tags.length > 0 ? c.tags.map((t) => `#${t}`).join(' ') : '無';
       const tasks = tasksByCase[c.id] ?? [];
@@ -117,7 +118,9 @@ export function buildCaseCsv(
       escape(c.title),
       escape(c.customerIssue ?? ''),
       escape(nbMap.get(c.notebookId) ?? ''),
-      escape(c.status === 'archived' ? '已歸檔' : '未處理'),
+      escape(
+        c.status === 'archived' ? '已歸檔' : c.status === 'trashed' ? '回收桶' : '未處理'
+      ),
       escape(c.priority === 'high' ? '重點處理' : '一般處理'),
       escape(c.tags.join(', ')),
       escape(tasks.length > 0 ? `${done}/${tasks.length}` : '0/0'),

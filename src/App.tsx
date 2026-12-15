@@ -8,8 +8,10 @@ import {
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  RotateCcw,
   Search,
   Settings,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -25,11 +27,14 @@ import {
   deleteCaseMedia,
   deleteNotebookAndHandleCases,
   deleteTask,
+  emptyTrashCascade,
   importWorkspaceBundle,
   loadWorkspaceSnapshot,
   moveCaseToNotebook,
+  moveCaseToTrash,
   moveTaskToCase,
   reopenCase,
+  restoreCaseFromTrash,
   seedStarterWorkspace,
   swapTaskOrder,
   toggleCasePriority,
@@ -189,6 +194,9 @@ export default function App() {
   const [editingNotebook, setEditingNotebook] = useState<Notebook | null>(null);
   const [deletingNotebook, setDeletingNotebook] = useState<Notebook | null>(null);
   const [deletingCase, setDeletingCase] = useState<CaseRecord | null>(null);
+  const [emptyTrashConfirmOpen, setEmptyTrashConfirmOpen] = useState(false);
+  const [trashToast, setTrashToast] = useState<{ caseId: string; title: string } | null>(null);
+  const trashToastTimerRef = useRef<number | null>(null);
   const [movingTask, setMovingTask] = useState<CaseTask | null>(null);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -284,14 +292,19 @@ export default function App() {
     mediaByCase,
   ]);
 
-  // Sidebar & Tag aggregations
+  // Sidebar & Tag aggregations (excluding trashed cases from active counts/tags)
   const counts = useMemo(() => {
     let pending = 0;
     let priority = 0;
     let archived = 0;
+    let trash = 0;
     const byNotebook: Record<string, number> = {};
 
     for (const c of cases) {
+      if (c.status === 'trashed') {
+        trash += 1;
+        continue;
+      }
       if (c.status === 'pending') {
         pending += 1;
         if (c.priority === 'high') priority += 1;
@@ -304,7 +317,7 @@ export default function App() {
         }
       } else if (viewMode === 'all') {
         byNotebook[c.notebookId] = (byNotebook[c.notebookId] ?? 0) + 1;
-      } else {
+      } else if (viewMode !== 'trash') {
         if (c.status === 'pending') {
           byNotebook[c.notebookId] = (byNotebook[c.notebookId] ?? 0) + 1;
         }
@@ -315,7 +328,8 @@ export default function App() {
       pending,
       priority,
       archived,
-      all: cases.length,
+      all: pending + archived,
+      trash,
       byNotebook,
     };
   }, [cases, viewMode]);
@@ -323,6 +337,7 @@ export default function App() {
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
     for (const c of cases) {
+      if (c.status === 'trashed') continue;
       for (const t of c.tags) {
         map.set(t, (map.get(t) ?? 0) + 1);
       }
@@ -336,18 +351,23 @@ export default function App() {
   const filteredCases = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = cases.filter((c) => {
-      if (viewMode === 'pending' && c.status !== 'pending') return false;
-      if (viewMode === 'priority' && (c.status !== 'pending' || c.priority !== 'high')) {
-        return false;
-      }
-      if (viewMode === 'archived' && c.status !== 'archived') return false;
+      if (viewMode === 'trash') {
+        if (c.status !== 'trashed') return false;
+      } else {
+        if (c.status === 'trashed') return false;
+        if (viewMode === 'pending' && c.status !== 'pending') return false;
+        if (viewMode === 'priority' && (c.status !== 'pending' || c.priority !== 'high')) {
+          return false;
+        }
+        if (viewMode === 'archived' && c.status !== 'archived') return false;
 
-      if (selectedNotebookId !== 'all' && c.notebookId !== selectedNotebookId) {
-        return false;
-      }
+        if (selectedNotebookId !== 'all' && c.notebookId !== selectedNotebookId) {
+          return false;
+        }
 
-      if (selectedTag && !c.tags.includes(selectedTag)) {
-        return false;
+        if (selectedTag && !c.tags.includes(selectedTag)) {
+          return false;
+        }
       }
 
       if (q) {
@@ -371,6 +391,12 @@ export default function App() {
     });
 
     list.sort((a, b) => {
+      if (viewMode === 'trash') {
+        return (
+          getTimestampMillis(b.deletedAt ?? b.updatedAt) -
+          getTimestampMillis(a.deletedAt ?? a.updatedAt)
+        );
+      }
       if (sortMode === 'priorityFirst') {
         if (a.priority !== b.priority) {
           return a.priority === 'high' ? -1 : 1;
@@ -401,10 +427,17 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (filteredCases.length > 0 && (!selectedCaseId || !cases.some((c) => c.id === selectedCaseId))) {
+    const selectedVisible = selectedCaseId && filteredCases.some((c) => c.id === selectedCaseId);
+    const selectedWasTrashedOutsideTrash =
+      selectedCase?.status === 'trashed' && viewMode !== 'trash';
+    const selectedExistsAtAll = selectedCaseId && cases.some((c) => c.id === selectedCaseId);
+
+    if (filteredCases.length > 0 && (!selectedCaseId || !selectedExistsAtAll || selectedWasTrashedOutsideTrash || (!selectedVisible && viewMode === 'trash'))) {
       setSelectedCaseId(filteredCases[0].id);
+    } else if (filteredCases.length === 0 && (selectedWasTrashedOutsideTrash || viewMode === 'trash')) {
+      setSelectedCaseId(null);
     }
-  }, [filteredCases, selectedCaseId, cases]);
+  }, [filteredCases, selectedCaseId, selectedCase, cases, viewMode]);
 
   if (!workspaceReady) {
     return (
@@ -439,11 +472,45 @@ export default function App() {
     });
 
     await reloadWorkspace();
-    if (viewMode === 'archived') {
+    if (viewMode === 'archived' || viewMode === 'trash') {
       setViewMode('pending');
     }
     setSelectedCaseId(created.id);
     setMobileShowEditor(true);
+  };
+
+  const handleMoveToTrashWithUndo = async (c: CaseRecord) => {
+    await moveCaseToTrash(c.id);
+    if (selectedCaseId === c.id) {
+      setMobileShowEditor(false);
+    }
+    await reloadWorkspace();
+    if (trashToastTimerRef.current) {
+      window.clearTimeout(trashToastTimerRef.current);
+    }
+    setTrashToast({
+      caseId: c.id,
+      title: c.title.trim() || c.caseCode,
+    });
+    trashToastTimerRef.current = window.setTimeout(() => {
+      setTrashToast(null);
+    }, 5500);
+  };
+
+  const handleRestoreFromTrash = async (caseId: string) => {
+    await restoreCaseFromTrash(caseId);
+    if (trashToast?.caseId === caseId) {
+      setTrashToast(null);
+    }
+    await reloadWorkspace();
+  };
+
+  const handleDeleteOrTrashCase = (c: CaseRecord) => {
+    if (c.status === 'trashed') {
+      setDeletingCase(c);
+    } else {
+      void handleMoveToTrashWithUndo(c);
+    }
   };
 
   const handleSaveNotebookModal = async (data: {
@@ -519,6 +586,7 @@ export default function App() {
                 { id: 'pending', label: '未處理' },
                 { id: 'priority', label: '重點' },
                 { id: 'archived', label: '已歸檔' },
+                { id: 'trash', label: counts.trash > 0 ? `回收桶 (${counts.trash})` : '回收桶' },
               ] as const
             ).map((tab) => (
               <button
@@ -527,7 +595,9 @@ export default function App() {
                 onClick={() => setViewMode(tab.id)}
                 className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   viewMode === tab.id
-                    ? 'cn-surface cn-text shadow-xs'
+                    ? tab.id === 'trash'
+                      ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300 shadow-xs'
+                      : 'cn-surface cn-text shadow-xs'
                     : 'cn-text-muted hover:cn-text'
                 }`}
               >
@@ -744,7 +814,7 @@ export default function App() {
                   selectedTag={selectedTag}
                   searchQuery={searchQuery}
                   onCreateCase={() => void handleCreateNewCase()}
-                  totalCasesInWorkspace={cases.length}
+                  totalCasesInWorkspace={counts.all}
                   seeding={seeding}
                   onSeedStarter={async () => {
                     setSeeding(true);
@@ -773,6 +843,9 @@ export default function App() {
                     await moveCaseToNotebook(c.id, targetNbId);
                     await reloadWorkspace();
                   }}
+                  onQuickDeleteCase={handleDeleteOrTrashCase}
+                  onQuickRestoreCase={(c) => void handleRestoreFromTrash(c.id)}
+                  onEmptyTrash={() => setEmptyTrashConfirmOpen(true)}
                 />
               </div>
             </div>
@@ -871,7 +944,7 @@ export default function App() {
                 selectedTag={selectedTag}
                 searchQuery={searchQuery}
                 onCreateCase={() => void handleCreateNewCase()}
-                totalCasesInWorkspace={cases.length}
+                totalCasesInWorkspace={counts.all}
                 seeding={seeding}
                 onSeedStarter={async () => {
                   setSeeding(true);
@@ -900,6 +973,9 @@ export default function App() {
                   await moveCaseToNotebook(c.id, targetNbId);
                   await reloadWorkspace();
                 }}
+                onQuickDeleteCase={handleDeleteOrTrashCase}
+                onQuickRestoreCase={(c) => void handleRestoreFromTrash(c.id)}
+                onEmptyTrash={() => setEmptyTrashConfirmOpen(true)}
               />
             </div>
 
@@ -948,7 +1024,8 @@ export default function App() {
               await reopenCase(caseId);
               await reloadWorkspace();
             }}
-            onDeleteCase={(c) => setDeletingCase(c)}
+            onRestoreFromTrash={handleRestoreFromTrash}
+            onDeleteCase={handleDeleteOrTrashCase}
             onExportSingleCase={() => setExportModalOpen(true)}
             onAddTask={async (caseId, taskTitle) => {
               const currentTasks = tasksByCase[caseId] ?? [];
@@ -1010,7 +1087,8 @@ export default function App() {
         otherNotebooks={notebooks.filter((n) => n.id !== deletingNotebook?.id)}
         caseCount={
           deletingNotebook
-            ? cases.filter((c) => c.notebookId === deletingNotebook.id).length
+            ? cases.filter((c) => c.notebookId === deletingNotebook.id && c.status !== 'trashed')
+                .length
             : 0
         }
         onClose={() => setDeletingNotebook(null)}
@@ -1026,14 +1104,35 @@ export default function App() {
 
       <ConfirmDeleteModal
         open={deletingCase !== null}
-        title="刪除立案案件"
-        description={`確定要刪除案件「${deletingCase?.title ?? ''}」嗎？連同該案件底下的任務、連結與附圖都將永久刪除。`}
+        title="永久刪除案件"
+        description={`確定要從回收桶永久刪除案件「${
+          deletingCase?.title.trim() || deletingCase?.caseCode || ''
+        }」嗎？`}
+        warningNote="提醒：在回收桶內執行刪除將會「永久刪除」此案件及其所有任務、連結與附圖，刪除後無法再還原！"
+        confirmLabel="確認永久刪除"
         onClose={() => setDeletingCase(null)}
         onConfirm={async () => {
           if (!deletingCase) return;
           const deletedId = deletingCase.id;
           await deleteCaseCascade(deletedId);
           if (selectedCaseId === deletedId) {
+            setSelectedCaseId(null);
+            setMobileShowEditor(false);
+          }
+          await reloadWorkspace();
+        }}
+      />
+
+      <ConfirmDeleteModal
+        open={emptyTrashConfirmOpen}
+        title="永久清空回收桶"
+        description={`確定要永久清空回收桶內的全部 ${counts.trash} 筆案件嗎？`}
+        warningNote="提醒：清空回收桶將會「永久刪除」桶內所有案件與底下的任務、連結及附圖，執行後完全無法還原！"
+        confirmLabel="永久清空全部"
+        onClose={() => setEmptyTrashConfirmOpen(false)}
+        onConfirm={async () => {
+          await emptyTrashCascade();
+          if (viewMode === 'trash') {
             setSelectedCaseId(null);
             setMobileShowEditor(false);
           }
@@ -1060,7 +1159,7 @@ export default function App() {
         onClose={() => setExportModalOpen(false)}
         selectedCase={selectedCase}
         filteredCases={filteredCases}
-        allCases={cases}
+        allCases={cases.filter((c) => c.status !== 'trashed')}
         notebooks={notebooks}
         tasksByCase={tasksByCase}
         linksByCase={linksByCase}
@@ -1122,6 +1221,32 @@ export default function App() {
           await reloadWorkspace();
         }}
       />
+
+      {/* Undo Trash Toast */}
+      {trashToast && (
+        <div className="fixed bottom-5 right-5 z-50 flex items-center gap-3 px-4 py-2.5 cn-surface border cn-border rounded-xl shadow-lg text-xs cn-text">
+          <Trash2 className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+          <span className="max-w-[220px] truncate">
+            已將「{trashToast.title}」移至回收桶
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRestoreFromTrash(trashToast.caseId)}
+            className="inline-flex items-center gap-1 font-semibold cn-accent-text hover:underline cursor-pointer shrink-0"
+          >
+            <RotateCcw className="w-3 h-3" />
+            反悔復原
+          </button>
+          <button
+            type="button"
+            onClick={() => setTrashToast(null)}
+            className="p-0.5 cn-text-muted hover:cn-text cursor-pointer shrink-0"
+            aria-label="關閉提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

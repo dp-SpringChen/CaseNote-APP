@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
@@ -185,7 +186,7 @@ export function DeleteNotebookModal({
 
   useEffect(() => {
     if (notebook) {
-      setTargetId(otherNotebooks[0]?.id ?? '');
+      setTargetId(otherNotebooks[0]?.id ?? '__trash__');
     }
   }, [notebook, otherNotebooks]);
 
@@ -209,11 +210,11 @@ export function DeleteNotebookModal({
         </h2>
         <p className="text-sm cn-text-secondary mb-4 leading-relaxed">
           {caseCount > 0
-            ? `此記事本內尚有 ${caseCount} 筆案件。請選擇要將未處理案件搬移到其他記事本，或一併刪除。`
+            ? `此記事本內尚有 ${caseCount} 筆案件。請選擇要將案件搬移至其他記事本、移至回收桶，或永久刪除。`
             : '確定要刪除此空的記事本嗎？此動作無法復原。'}
         </p>
 
-        {caseCount > 0 && otherNotebooks.length > 0 && (
+        {caseCount > 0 && (
           <div className="mb-5">
             <label className="block text-xs font-semibold cn-text-secondary mb-1.5">
               案件處理方式
@@ -225,10 +226,11 @@ export function DeleteNotebookModal({
             >
               {otherNotebooks.map((nb) => (
                 <option key={nb.id} value={nb.id}>
-                  將未處理案件搬移至「{nb.name}」
+                  將案件搬移至「{nb.name}」
                 </option>
               ))}
-              <option value="">一併刪除記事本內所有案件</option>
+              <option value="__trash__">將案件移至回收桶（可反悔還原）</option>
+              <option value="">永久刪除記事本內所有案件（無法復原）</option>
             </select>
           </div>
         )}
@@ -277,7 +279,7 @@ export function MoveTaskModal({
   const [targetCaseId, setTargetCaseId] = useState('');
   const [moving, setMoving] = useState(false);
 
-  const availableCases = cases.filter((c) => c.id !== task?.caseId);
+  const availableCases = cases.filter((c) => c.id !== task?.caseId && c.status !== 'trashed');
   const nbMap = new Map(notebooks.map((n) => [n.id, n.name]));
 
   useEffect(() => {
@@ -584,6 +586,8 @@ interface ConfirmDeleteModalProps {
   open: boolean;
   title: string;
   description: string;
+  warningNote?: string;
+  confirmLabel?: string;
   onClose: () => void;
   onConfirm: () => Promise<void>;
 }
@@ -592,6 +596,8 @@ export function ConfirmDeleteModal({
   open,
   title,
   description,
+  warningNote,
+  confirmLabel = '確認刪除',
   onClose,
   onConfirm,
 }: ConfirmDeleteModalProps) {
@@ -611,10 +617,24 @@ export function ConfirmDeleteModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50">
-      <div className="w-full max-w-sm cn-surface border cn-border rounded-xl shadow-lg p-5">
-        <h2 className="text-base font-semibold cn-text mb-2">{title}</h2>
-        <p className="text-sm cn-text-secondary mb-5 leading-relaxed">{description}</p>
-        <div className="flex items-center justify-end gap-2">
+      <div className="w-full max-w-md cn-surface border cn-border rounded-xl shadow-lg p-5">
+        <div className="flex items-start gap-3 mb-2">
+          <span className="p-2 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 shrink-0">
+            <AlertTriangle className="w-4 h-4" />
+          </span>
+          <div>
+            <h2 className="text-base font-semibold cn-text">{title}</h2>
+            <p className="text-sm cn-text-secondary mt-1.5 leading-relaxed">{description}</p>
+          </div>
+        </div>
+
+        {warningNote && (
+          <div className="mt-3 mb-4 px-3 py-2.5 rounded-lg bg-red-50 border border-red-200 dark:bg-red-950/40 dark:border-red-800 text-xs font-semibold text-red-700 dark:text-red-300 leading-relaxed">
+            {warningNote}
+          </div>
+        )}
+
+        <div className="flex items-center justify-end gap-2 mt-5">
           <button
             type="button"
             onClick={onClose}
@@ -626,9 +646,10 @@ export function ConfirmDeleteModal({
             type="button"
             onClick={handleConfirm}
             disabled={loading}
-            className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-lg cursor-pointer"
           >
-            {loading ? '刪除中...' : '確認刪除'}
+            <Trash2 className="w-3.5 h-3.5" />
+            {loading ? '刪除中...' : confirmLabel}
           </button>
         </div>
       </div>

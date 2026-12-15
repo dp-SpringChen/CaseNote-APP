@@ -56,6 +56,7 @@ interface CaseEditorPaneProps {
   onMoveNotebook: (caseId: string, notebookId: string) => Promise<void>;
   onArchiveCase: (caseId: string) => Promise<void>;
   onReopenCase: (caseId: string) => Promise<void>;
+  onRestoreFromTrash: (caseId: string) => Promise<void>;
   onDeleteCase: (c: CaseRecord) => void;
   onExportSingleCase: () => void;
   onAddTask: (caseId: string, title: string) => Promise<void>;
@@ -86,6 +87,7 @@ export function CaseEditorPane({
   onMoveNotebook,
   onArchiveCase,
   onReopenCase,
+  onRestoreFromTrash,
   onDeleteCase,
   onExportSingleCase,
   onAddTask,
@@ -166,6 +168,8 @@ export function CaseEditorPane({
   }, [selectedCase]);
 
   const isArchived = selectedCase?.status === 'archived';
+  const isTrashed = selectedCase?.status === 'trashed';
+  const isReadOnly = isArchived || isTrashed;
 
   const hasUnsavedChanges =
     selectedCase !== null &&
@@ -177,7 +181,7 @@ export function CaseEditorPane({
       JSON.stringify(tags) !== JSON.stringify(selectedCase.tags));
 
   const commitSave = async () => {
-    if (!selectedCase || selectedCase.status === 'archived') return;
+    if (!selectedCase || isReadOnly) return;
     if (!hasUnsavedChanges) {
       setSaveState('saved');
       return;
@@ -201,7 +205,7 @@ export function CaseEditorPane({
 
   // Debounced auto-save (>= 1.2s)
   useEffect(() => {
-    if (!selectedCase || selectedCase.status === 'archived' || !hasUnsavedChanges) {
+    if (!selectedCase || isReadOnly || !hasUnsavedChanges) {
       return;
     }
     setSaveState('dirty');
@@ -239,7 +243,7 @@ export function CaseEditorPane({
   }
 
   const handleInsertTimestamp = () => {
-    if (isArchived) return;
+    if (isReadOnly) return;
     const now = new Date();
     const y = now.getFullYear();
     const m = String(now.getMonth() + 1).padStart(2, '0');
@@ -270,7 +274,7 @@ export function CaseEditorPane({
   };
 
   const handleAddTag = (tagToAdd: string) => {
-    if (isArchived) return;
+    if (isReadOnly) return;
     const clean = tagToAdd.trim().replace(/^#/, '').slice(0, SCHEMA_LIMITS.CASE_TAG_LEN_MAX);
     if (!clean) return;
     if (tags.includes(clean)) {
@@ -283,12 +287,12 @@ export function CaseEditorPane({
   };
 
   const handleRemoveTag = (tag: string) => {
-    if (isArchived) return;
+    if (isReadOnly) return;
     setTags(tags.filter((t) => t !== tag));
   };
 
   const handlePriorityToggle = async () => {
-    if (isArchived) return;
+    if (isReadOnly) return;
     const nextPriority: CasePriority = priority === 'high' ? 'normal' : 'high';
     setPriority(nextPriority);
     await onSaveCase(selectedCase.id, {
@@ -413,7 +417,7 @@ export function CaseEditorPane({
             <FolderInput className="w-3.5 h-3.5 cn-text-muted shrink-0" />
             <select
               aria-label="搬移記事本"
-              disabled={isArchived}
+              disabled={isReadOnly}
               value={selectedCase.notebookId}
               onChange={(e) => onMoveNotebook(selectedCase.id, e.target.value)}
               className="text-xs font-medium cn-text-secondary cn-surface-alt border cn-border rounded-md px-2.5 py-1.5 focus:outline-none disabled:opacity-60 cursor-pointer"
@@ -429,7 +433,7 @@ export function CaseEditorPane({
           {/* Priority Toggle */}
           <button
             type="button"
-            disabled={isArchived}
+            disabled={isReadOnly}
             onClick={handlePriorityToggle}
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60 ${
               priority === 'high'
@@ -446,7 +450,7 @@ export function CaseEditorPane({
 
         <div className="flex items-center gap-2 shrink-0">
           {/* Save State Indicator + Manual Save */}
-          {!isArchived && (
+          {!isReadOnly && (
             <button
               type="button"
               onClick={() => void commitSave()}
@@ -476,49 +480,100 @@ export function CaseEditorPane({
             </button>
           )}
 
-          {/* Archive / Reopen */}
-          {isArchived ? (
-            <button
-              type="button"
-              onClick={() => onReopenCase(selectedCase.id)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold cn-accent-soft border cn-border rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              重新開啟
-            </button>
+          {/* Trash vs Archive / Reopen */}
+          {isTrashed ? (
+            <>
+              <button
+                type="button"
+                onClick={() => onRestoreFromTrash(selectedCase.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold cn-accent-soft border cn-border rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                還原案件
+              </button>
+              <button
+                type="button"
+                onClick={() => onDeleteCase(selectedCase)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                永久刪除
+              </button>
+            </>
           ) : (
-            <button
-              type="button"
-              onClick={handleArchiveAction}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 dark:text-emerald-300 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 dark:border-emerald-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <Archive className="w-3.5 h-3.5" />
-              處理後歸檔
-            </button>
+            <>
+              {isArchived ? (
+                <button
+                  type="button"
+                  onClick={() => onReopenCase(selectedCase.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold cn-accent-soft border cn-border rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  重新開啟
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleArchiveAction}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 dark:text-emerald-300 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 dark:border-emerald-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  處理後歸檔
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onExportSingleCase}
+                title="匯出此案件"
+                className="p-1.5 cn-text-muted hover:cn-text rounded-md transition-colors cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onDeleteCase(selectedCase)}
+                title="移至回收桶"
+                className="p-1.5 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded-md transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </>
           )}
-
-          <button
-            type="button"
-            onClick={onExportSingleCase}
-            title="匯出此案件"
-            className="p-1.5 cn-text-muted hover:cn-text rounded-md transition-colors cursor-pointer"
-          >
-            <Download className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onDeleteCase(selectedCase)}
-            title="刪除案件"
-            className="p-1.5 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded-md transition-colors cursor-pointer"
-          >
-            <Trash2 className="w-4 h-4" />
-          </button>
         </div>
       </div>
 
+      {/* Trashed Warning Banner */}
+      {isTrashed && (
+        <div className="px-6 py-2.5 bg-rose-50/80 border-b border-rose-200 dark:bg-rose-950/40 dark:border-rose-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs font-medium text-rose-800 dark:text-rose-300">
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              此案件已於 {formatTimestamp(selectedCase.deletedAt ?? selectedCase.updatedAt)} 移至回收桶（已鎖定編輯）。您可以還原或執行永久刪除。
+            </span>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onRestoreFromTrash(selectedCase.id)}
+              className="text-xs font-semibold text-rose-800 dark:text-rose-200 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+            >
+              立即還原
+            </button>
+            <button
+              type="button"
+              onClick={() => onDeleteCase(selectedCase)}
+              className="text-xs font-semibold text-red-700 dark:text-red-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+            >
+              永久刪除
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Archived Read-only Banner */}
-      {isArchived && (
+      {!isTrashed && isArchived && (
         <div className="px-6 py-2.5 bg-emerald-50/70 border-b border-emerald-200 dark:bg-emerald-950/30 dark:border-emerald-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs font-medium text-emerald-800 dark:text-emerald-300">
             <Lock className="w-3.5 h-3.5 shrink-0" />
@@ -545,7 +600,7 @@ export function CaseEditorPane({
               <span className="cn-text-secondary font-medium">立案編號</span>
               <input
                 type="text"
-                disabled={isArchived}
+                disabled={isReadOnly}
                 maxLength={SCHEMA_LIMITS.CASE_CODE_MAX}
                 value={caseCode}
                 onChange={(e) => setCaseCode(e.target.value)}
@@ -566,12 +621,12 @@ export function CaseEditorPane({
             <input
               ref={titleInputRef}
               type="text"
-              disabled={isArchived}
+              disabled={isReadOnly}
               maxLength={SCHEMA_LIMITS.CASE_TITLE_MAX}
               value={title}
               onFocus={() => {
                 if (
-                  !isArchived &&
+                  !isReadOnly &&
                   (title === '新立案案件' || title === '未命名立案') &&
                   !customerIssue.trim() &&
                   !content.trim()
@@ -598,7 +653,7 @@ export function CaseEditorPane({
                 className="inline-flex items-center gap-1 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border px-2 py-1 rounded-md"
               >
                 #{tag}
-                {!isArchived && (
+                {!isReadOnly && (
                   <button
                     type="button"
                     onClick={() => handleRemoveTag(tag)}
@@ -611,7 +666,7 @@ export function CaseEditorPane({
               </span>
             ))}
 
-            {!isArchived && tags.length < SCHEMA_LIMITS.CASE_TAGS_MAX && (
+            {!isReadOnly && tags.length < SCHEMA_LIMITS.CASE_TAGS_MAX && (
               <div className="inline-flex items-center gap-1">
                 <input
                   type="text"
@@ -649,7 +704,7 @@ export function CaseEditorPane({
             </label>
             <textarea
               id="customer-issue-input"
-              disabled={isArchived}
+              disabled={isReadOnly}
               maxLength={SCHEMA_LIMITS.CUSTOMER_ISSUE_MAX}
               value={customerIssue}
               onChange={(e) => setCustomerIssue(e.target.value)}
@@ -667,7 +722,7 @@ export function CaseEditorPane({
                 處理內容與簡易紀錄（支援直接 Ctrl+V 貼上剪貼簿圖片）
               </label>
 
-              {!isArchived && (
+              {!isReadOnly && (
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -699,7 +754,7 @@ export function CaseEditorPane({
 
             <textarea
               ref={textareaRef}
-              disabled={isArchived}
+              disabled={isReadOnly}
               maxLength={SCHEMA_LIMITS.CASE_CONTENT_MAX}
               value={content}
               onChange={(e) => setContent(e.target.value)}
@@ -724,24 +779,26 @@ export function CaseEditorPane({
             </div>
 
             {/* Add Task Input */}
-            <form onSubmit={handleAddTaskSubmit} className="flex items-center gap-2 mb-3">
-              <input
-                type="text"
-                maxLength={SCHEMA_LIMITS.TASK_TITLE_MAX}
-                value={newTaskTitle}
-                onChange={(e) => setNewTaskTitle(e.target.value)}
-                placeholder="+ 輸入任務內容並按 Enter 新增..."
-                className="flex-1 px-3 py-2 text-sm border cn-border rounded-lg cn-surface-alt cn-text placeholder:cn-text-muted focus:cn-surface focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={!newTaskTitle.trim()}
-                className="inline-flex items-center gap-1 px-3.5 py-2 text-xs font-semibold text-white cn-accent-bg disabled:opacity-40 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                添加任務
-              </button>
-            </form>
+            {!isTrashed && (
+              <form onSubmit={handleAddTaskSubmit} className="flex items-center gap-2 mb-3">
+                <input
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.TASK_TITLE_MAX}
+                  value={newTaskTitle}
+                  onChange={(e) => setNewTaskTitle(e.target.value)}
+                  placeholder="+ 輸入任務內容並按 Enter 新增..."
+                  className="flex-1 px-3 py-2 text-sm border cn-border rounded-lg cn-surface-alt cn-text placeholder:cn-text-muted focus:cn-surface focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!newTaskTitle.trim()}
+                  className="inline-flex items-center gap-1 px-3.5 py-2 text-xs font-semibold text-white cn-accent-bg disabled:opacity-40 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  添加任務
+                </button>
+              </form>
+            )}
 
             {sortedTasks.length > 0 ? (
               <div className="divide-y cn-border border rounded-xl overflow-hidden cn-surface">
@@ -755,8 +812,11 @@ export function CaseEditorPane({
                       <div className="flex items-center gap-3 flex-1 min-w-0">
                         <button
                           type="button"
+                          disabled={isTrashed}
                           onClick={() => onToggleTask(task.id, !task.completed)}
-                          className={`w-4.5 h-4.5 rounded flex items-center justify-center border transition-colors shrink-0 cursor-pointer ${
+                          className={`w-4.5 h-4.5 rounded flex items-center justify-center border transition-colors shrink-0 ${
+                            isTrashed ? 'opacity-60 cursor-default' : 'cursor-pointer'
+                          } ${
                             task.completed
                               ? 'bg-emerald-600 border-emerald-600 text-white'
                               : 'cn-border cn-surface'
@@ -802,6 +862,7 @@ export function CaseEditorPane({
                         ) : (
                           <span
                             onDoubleClick={() => {
+                              if (isTrashed) return;
                               setEditingTaskId(task.id);
                               setEditingTaskValue(task.title);
                             }}
@@ -814,7 +875,7 @@ export function CaseEditorPane({
                         )}
                       </div>
 
-                      {!isEditing && (
+                      {!isEditing && !isTrashed && (
                         <div className="flex items-center gap-1 opacity-70 group-hover:opacity-100 transition-opacity shrink-0">
                           <button
                             type="button"
@@ -899,14 +960,16 @@ export function CaseEditorPane({
               <h3 className="text-sm font-semibold cn-text">
                 相關連結 <span className="font-mono tabular-nums text-xs cn-text-muted font-normal ml-1">{links.length}</span>
               </h3>
-              <button
-                type="button"
-                onClick={() => setShowLinkForm((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-medium cn-accent-text hover:opacity-80 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                新增連結
-              </button>
+              {!isTrashed && (
+                <button
+                  type="button"
+                  onClick={() => setShowLinkForm((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs font-medium cn-accent-text hover:opacity-80 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  新增連結
+                </button>
+              )}
             </div>
 
             {showLinkForm && (
@@ -959,14 +1022,16 @@ export function CaseEditorPane({
                         {lk.url}
                       </span>
                     </a>
-                    <button
-                      type="button"
-                      onClick={() => onDeleteLink(lk.id)}
-                      title="移除連結"
-                      className="p-1 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {!isTrashed && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteLink(lk.id)}
+                        title="移除連結"
+                        className="p-1 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -985,33 +1050,35 @@ export function CaseEditorPane({
               <h3 className="text-sm font-semibold cn-text">
                 附圖紀錄 <span className="font-mono tabular-nums text-xs cn-text-muted font-normal ml-1">{mediaList.length}</span>
               </h3>
-              <div className="flex items-center gap-2">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  multiple
-                  onChange={handleFileChange}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={mediaBusy}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border hover:opacity-90 rounded-md cursor-pointer"
-                >
-                  <ImagePlus className="w-3.5 h-3.5 cn-accent-text" />
-                  選擇圖片
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowImageUrlForm((v) => !v)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border hover:opacity-90 rounded-md cursor-pointer"
-                >
-                  <Link2 className="w-3.5 h-3.5 cn-accent-text" />
-                  圖片網址
-                </button>
-              </div>
+              {!isTrashed && (
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={mediaBusy}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border hover:opacity-90 rounded-md cursor-pointer"
+                  >
+                    <ImagePlus className="w-3.5 h-3.5 cn-accent-text" />
+                    選擇圖片
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowImageUrlForm((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border hover:opacity-90 rounded-md cursor-pointer"
+                  >
+                    <Link2 className="w-3.5 h-3.5 cn-accent-text" />
+                    圖片網址
+                  </button>
+                </div>
+              )}
             </div>
 
             {mediaNotice && (
@@ -1074,22 +1141,27 @@ export function CaseEditorPane({
                       <span className="text-xs cn-text-secondary truncate">
                         {m.caption || '未命名圖片'}
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteMedia(m.id)}
-                        className="p-1 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer shrink-0"
-                        title="刪除圖片"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
+                      {!isTrashed && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteMedia(m.id)}
+                          className="p-1 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer shrink-0"
+                          title="刪除圖片"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
               <div
-                onDragOver={(e) => e.preventDefault()}
+                onDragOver={(e) => {
+                  if (!isTrashed) e.preventDefault();
+                }}
                 onDrop={async (e) => {
+                  if (isTrashed) return;
                   e.preventDefault();
                   const files = e.dataTransfer?.files;
                   if (!files) return;
@@ -1101,7 +1173,9 @@ export function CaseEditorPane({
                 }}
                 className="border border-dashed cn-border rounded-xl px-4 py-6 text-center text-xs cn-text-muted cn-surface-alt"
               >
-                {mediaBusy
+                {isTrashed
+                  ? '此案件位於回收桶中，尚無附圖'
+                  : mediaBusy
                   ? '正在壓縮並儲存圖片...'
                   : '可直接在此頁面按 Ctrl+V / Cmd+V 貼上截圖，或拖曳圖片檔案至此處'}
               </div>
