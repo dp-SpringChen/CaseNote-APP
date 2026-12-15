@@ -87,6 +87,7 @@ import {
   writeViaLocalBridge,
   type LocalBridgeStatus,
 } from './utils/localFsSync';
+import { APP_VERSION } from './version';
 
 const FONT_CSS_MAP: Record<FontFamilyOption, string> = {
   sans: '"Plus Jakarta Sans", "Noto Sans TC", "Microsoft JhengHei UI", "Microsoft JhengHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
@@ -770,6 +771,12 @@ export default function App() {
             </span>
             <span className="text-base font-bold tracking-tight cn-text">
               案卷筆記
+            </span>
+            <span
+              className="text-[11px] font-mono tabular-nums cn-text-muted ml-0.5"
+              title={`目前運行版本 v${APP_VERSION}`}
+            >
+              v{APP_VERSION}
             </span>
           </div>
         </div>

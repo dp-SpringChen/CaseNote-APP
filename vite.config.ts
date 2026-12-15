@@ -4,7 +4,18 @@ import fs from 'fs';
 import path from 'path';
 import { defineConfig } from 'vite';
 
-function createPortableServerJs(htmlRelativePath: string): string {
+function getPackageVersion(): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')) as {
+      version?: string;
+    };
+    return pkg.version || '1.2.0';
+  } catch {
+    return '1.2.0';
+  }
+}
+
+function createPortableServerJs(htmlRelativePath: string, appVersion: string): string {
   const defaultEntry = '/' + htmlRelativePath.replace(/\\/g, '/');
   return [
     "const http = require('http');",
@@ -15,6 +26,7 @@ function createPortableServerJs(htmlRelativePath: string): string {
     'const root = __dirname;',
     "const defaultDataDir = path.join(root, 'CaseNoteData');",
     "const defaultBackupDir = path.join(root, 'CaseNoteBackup');",
+    `const appVersion = ${JSON.stringify(appVersion)};`,
     `const defaultEntry = ${JSON.stringify(defaultEntry)};`,
     'const mime = {',
     "  '.html': 'text/html; charset=utf-8',",
@@ -27,7 +39,7 @@ function createPortableServerJs(htmlRelativePath: string): string {
     '};',
     '',
     'function sendJson(res, status, data) {',
-    "  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });",
+    "  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });",
     '  res.end(JSON.stringify(data));',
     '}',
     '',
@@ -61,6 +73,7 @@ function createPortableServerJs(htmlRelativePath: string): string {
     "  if (reqPath === '/api/local-status' && req.method === 'GET') {",
     '    return sendJson(res, 200, {',
     '      ok: true,',
+    '      version: appVersion,',
     '      appDir: root,',
     '      defaultDataDir,',
     '      defaultBackupDir,',
@@ -100,7 +113,10 @@ function createPortableServerJs(htmlRelativePath: string): string {
     "    return res.end('Not found');",
     '  }',
     "  const ext = path.extname(filePath).toLowerCase();",
-    "  res.writeHead(200, { 'Content-Type': mime[ext] || 'application/octet-stream' });",
+    "  res.writeHead(200, {",
+    "    'Content-Type': mime[ext] || 'application/octet-stream',",
+    "    'Cache-Control': 'no-store, no-cache, must-revalidate',",
+    '  });',
     '  fs.createReadStream(filePath).pipe(res);',
     '});',
     '',
@@ -124,7 +140,7 @@ function createPortableServerJs(htmlRelativePath: string): string {
     "server.on('listening', () => {",
     '  const addr = server.address();',
     "  const url = 'http://127.0.0.1:' + addr.port + '/';",
-    "  console.log('CaseNote portable server running at ' + url);",
+    "  console.log('CaseNote v' + appVersion + ' portable server running at ' + url);",
     "  console.log('Close this window when you finish using the app.');",
     '  if (process.platform === "win32") {',
     '    cp.exec(\'start "" "\' + url + \'"\');',
@@ -289,9 +305,10 @@ export default defineConfig(() => {
             fs.rmdirSync(assetsDir);
           }
 
+          const appVersion = getPackageVersion();
           fs.writeFileSync(
             path.join(distDir, 'local-server.cjs'),
-            createPortableServerJs('index.html'),
+            createPortableServerJs('index.html', appVersion),
             'utf-8'
           );
           fs.writeFileSync(
@@ -304,6 +321,10 @@ export default defineConfig(() => {
             createPortableReadme(),
             'utf-8'
           );
+          const rootManualMd = path.resolve(__dirname, '使用說明.md');
+          if (fs.existsSync(rootManualMd)) {
+            fs.copyFileSync(rootManualMd, path.join(distDir, '使用說明.md'));
+          }
         },
       },
     ],

@@ -44,6 +44,7 @@ import {
   type LocalBridgeStatus,
 } from '../utils/localFsSync';
 import { downloadBlobFile, downloadTextFile } from '../utils/exportCases';
+import { APP_RELEASE_DATE, APP_VERSION } from '../version';
 
 interface SettingsModalProps {
   open: boolean;
@@ -388,8 +389,15 @@ export function SettingsModal({
       <div className="w-full max-w-2xl max-h-[88vh] flex flex-col cn-surface border cn-border rounded-xl shadow-xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b cn-border shrink-0">
-          <div className="flex items-center gap-4">
-            <h2 className="text-base font-semibold cn-text">系統與工作區設定</h2>
+          <div className="flex items-center gap-4 flex-wrap">
+            <div>
+              <h2 className="text-base font-semibold cn-text inline-flex items-center gap-2">
+                系統與工作區設定
+                <span className="text-xs font-mono font-normal cn-text-muted">
+                  v{APP_VERSION} ({APP_RELEASE_DATE})
+                </span>
+              </h2>
+            </div>
             <div className="flex items-center gap-1 p-0.5 cn-surface-alt rounded-lg border cn-border">
               <button
                 type="button"

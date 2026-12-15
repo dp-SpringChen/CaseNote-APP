@@ -231,6 +231,7 @@ export async function writeFileToDirectory(
 /* -------------------------------------------------------------------------- */
 export interface LocalBridgeStatus {
   available: boolean;
+  serverVersion?: string;
   appDir: string;
   defaultDataDir: string;
   defaultBackupDir: string;
@@ -251,6 +252,7 @@ export async function checkLocalBridge(): Promise<LocalBridgeStatus> {
     }
     const data = (await res.json()) as {
       ok?: boolean;
+      version?: string;
       appDir?: string;
       defaultDataDir?: string;
       defaultBackupDir?: string;
@@ -260,6 +262,7 @@ export async function checkLocalBridge(): Promise<LocalBridgeStatus> {
     }
     return {
       available: true,
+      serverVersion: data.version,
       appDir: data.appDir,
       defaultDataDir: data.defaultDataDir ?? '',
       defaultBackupDir: data.defaultBackupDir ?? '',
