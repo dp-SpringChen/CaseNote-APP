@@ -1,4 +1,4 @@
-import type { CaseLink, CaseMedia, CaseRecord, CaseTask, Notebook } from '../types';
+import type { CaseLink, CaseMedia, CasePriority, CaseRecord, CaseTask, Notebook } from '../types';
 import { buildCaseCsv, buildCaseMarkdown, formatTimestamp } from './exportCases';
 import { createZipBlob } from './zipBuilder';
 
@@ -175,6 +175,33 @@ export async function pickLocalDirectory(kind: LocalFolderKind): Promise<Directo
   }
 }
 
+export async function queryDirectoryPermission(
+  handle: FileSystemDirectoryHandle | null
+): Promise<'granted' | 'prompt' | 'denied' | 'none'> {
+  if (!handle) return 'none';
+  const h = handle as FSHandleWithPerm;
+  if (!h.queryPermission) return 'granted';
+  try {
+    return await h.queryPermission({ mode: 'readwrite' });
+  } catch {
+    return 'prompt';
+  }
+}
+
+export async function requestDirectoryPermission(
+  handle: FileSystemDirectoryHandle | null
+): Promise<boolean> {
+  if (!handle) return false;
+  const h = handle as FSHandleWithPerm;
+  if (!h.requestPermission) return true;
+  try {
+    const res = await h.requestPermission({ mode: 'readwrite' });
+    return res === 'granted';
+  } catch {
+    return false;
+  }
+}
+
 async function ensureWritePermission(handle: FileSystemDirectoryHandle): Promise<boolean> {
   const h = handle as FSHandleWithPerm;
   if (!h.queryPermission || !h.requestPermission) return true;
@@ -191,12 +218,135 @@ export async function writeFileToDirectory(
 ): Promise<void> {
   const allowed = await ensureWritePermission(handle);
   if (!allowed) {
-    throw new Error('尚未取得該本機資料夾的寫入權限，請重新授權。');
+    throw new Error('尚未取得該本機資料夾的寫入權限，請點擊重新授權。');
   }
   const fileHandle = await handle.getFileHandle(filename, { create: true });
   const writable = await fileHandle.createWritable();
   await writable.write(content);
   await writable.close();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Portable Desktop Local-Server Bridge (/api/local-status, /api/local-write) */
+/* -------------------------------------------------------------------------- */
+export interface LocalBridgeStatus {
+  available: boolean;
+  appDir: string;
+  defaultDataDir: string;
+  defaultBackupDir: string;
+}
+
+export async function checkLocalBridge(): Promise<LocalBridgeStatus> {
+  if (typeof window === 'undefined' || window.location.protocol === 'file:') {
+    return { available: false, appDir: '', defaultDataDir: '', defaultBackupDir: '' };
+  }
+  try {
+    const res = await fetch('/api/local-status', { method: 'GET' });
+    if (!res.ok) {
+      return { available: false, appDir: '', defaultDataDir: '', defaultBackupDir: '' };
+    }
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) {
+      return { available: false, appDir: '', defaultDataDir: '', defaultBackupDir: '' };
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      appDir?: string;
+      defaultDataDir?: string;
+      defaultBackupDir?: string;
+    };
+    if (!data.ok || !data.appDir) {
+      return { available: false, appDir: '', defaultDataDir: '', defaultBackupDir: '' };
+    }
+    return {
+      available: true,
+      appDir: data.appDir,
+      defaultDataDir: data.defaultDataDir ?? '',
+      defaultBackupDir: data.defaultBackupDir ?? '',
+    };
+  } catch {
+    return { available: false, appDir: '', defaultDataDir: '', defaultBackupDir: '' };
+  }
+}
+
+export async function writeViaLocalBridge(
+  dirPath: string,
+  filename: string,
+  content: string
+): Promise<{ ok: boolean; fullPath?: string; error?: string }> {
+  try {
+    const res = await fetch('/api/local-write', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dirPath, filename, content }),
+    });
+    const data = (await res.json()) as { ok?: boolean; fullPath?: string; error?: string };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || `HTTP ${res.status}` };
+    }
+    return { ok: true, fullPath: data.fullPath };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '無法連線至本機寫入服務' };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Real-Time Crash-Recovery Draft (synchronous localStorage mirror)           */
+/* -------------------------------------------------------------------------- */
+const LIVE_DRAFT_KEY = 'casenote_live_draft_v1';
+
+export interface LiveCaseDraft {
+  caseId: string;
+  title: string;
+  customerIssue: string;
+  caseCode: string;
+  content: string;
+  tags: string[];
+  priority: CasePriority;
+  updatedAt: number;
+}
+
+export function saveLiveDraft(draft: LiveCaseDraft): void {
+  try {
+    localStorage.setItem(LIVE_DRAFT_KEY, JSON.stringify(draft));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function loadLiveDraft(): LiveCaseDraft | null {
+  try {
+    const raw = localStorage.getItem(LIVE_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LiveCaseDraft>;
+    if (!parsed || typeof parsed.caseId !== 'string' || typeof parsed.updatedAt !== 'number') {
+      return null;
+    }
+    return {
+      caseId: parsed.caseId,
+      title: typeof parsed.title === 'string' ? parsed.title : '',
+      customerIssue: typeof parsed.customerIssue === 'string' ? parsed.customerIssue : '',
+      caseCode: typeof parsed.caseCode === 'string' ? parsed.caseCode : '',
+      content: typeof parsed.content === 'string' ? parsed.content : '',
+      tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : [],
+      priority: parsed.priority === 'high' ? 'high' : 'normal',
+      updatedAt: parsed.updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearLiveDraft(caseId?: string): void {
+  try {
+    if (caseId) {
+      const existing = loadLiveDraft();
+      if (existing && existing.caseId !== caseId) return;
+    }
+    localStorage.removeItem(LIVE_DRAFT_KEY);
+  } catch {
+    // Ignore
+  }
 }
 
 export function buildFullWorkspaceBackupJson(

@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Search,
   Settings,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -76,8 +77,15 @@ import { getTimestampMillis } from './utils/exportCases';
 import { parseImportFile } from './utils/importCases';
 import {
   buildFullWorkspaceBackupJson,
+  checkLocalBridge,
+  clearLiveDraft,
   loadDirectoryHandle,
+  loadLiveDraft,
+  queryDirectoryPermission,
+  saveLocalBackupSnapshot,
   writeFileToDirectory,
+  writeViaLocalBridge,
+  type LocalBridgeStatus,
 } from './utils/localFsSync';
 
 const FONT_CSS_MAP: Record<FontFamilyOption, string> = {
@@ -180,13 +188,47 @@ export default function App() {
     root.style.setProperty('--cn-editor-leading', String(preferences.lineHeight));
   }, [preferences]);
 
-  // Local FS directory handles (persisted in IndexedDB)
+  // Local FS directory handles (persisted in IndexedDB) & local bridge status
   const [dataDirHandle, setDataDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
   const [backupDirHandle, setBackupDirHandle] = useState<FileSystemDirectoryHandle | null>(null);
+  const [localBridge, setLocalBridge] = useState<LocalBridgeStatus>({
+    available: false,
+    appDir: '',
+    defaultDataDir: '',
+    defaultBackupDir: '',
+  });
+  const [lastDataSyncMsg, setLastDataSyncMsg] = useState<string | null>(null);
+  const [lastBackupSyncMsg, setLastBackupSyncMsg] = useState<string | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
 
   useEffect(() => {
     void loadDirectoryHandle('data').then(setDataDirHandle);
     void loadDirectoryHandle('backup').then(setBackupDirHandle);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void checkLocalBridge().then((bridge) => {
+      if (!active || !bridge.available) return;
+      setLocalBridge(bridge);
+      setPreferences((prev) => {
+        const nextData = prev.dataPathHint.trim() ? prev.dataPathHint : bridge.defaultDataDir;
+        const nextBackup = prev.backupPathHint.trim()
+          ? prev.backupPathHint
+          : bridge.defaultBackupDir;
+        if (nextData === prev.dataPathHint && nextBackup === prev.backupPathHint) {
+          return prev;
+        }
+        return {
+          ...prev,
+          dataPathHint: nextData,
+          backupPathHint: nextBackup,
+        };
+      });
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Modals
@@ -213,16 +255,56 @@ export default function App() {
     setMedia(snap.media);
   }, []);
 
-  // Initial local workspace load (no login required)
+  // Initial local workspace load + crash-recovery draft check (no login required)
   useEffect(() => {
     let active = true;
-    void reloadWorkspace().finally(() => {
-      if (active) setWorkspaceReady(true);
-    });
+    const init = async () => {
+      try {
+        let finalSnap = await loadWorkspaceSnapshot();
+        const draft = loadLiveDraft();
+        if (draft) {
+          const target = finalSnap.cases.find(
+            (c) => c.id === draft.caseId && c.status !== 'trashed'
+          );
+          if (target && draft.updatedAt > getTimestampMillis(target.updatedAt)) {
+            await updateCaseDetails(draft.caseId, {
+              title: draft.title,
+              customerIssue: draft.customerIssue,
+              caseCode: draft.caseCode || target.caseCode,
+              content: draft.content,
+              tags: draft.tags,
+              priority: draft.priority,
+            });
+            clearLiveDraft(draft.caseId);
+            finalSnap = await loadWorkspaceSnapshot();
+            if (active) {
+              setSelectedCaseId(draft.caseId);
+              setRecoveryNotice(
+                `已自動救回上次意外離開前未及時寫入的案件編輯：「${
+                  draft.title.trim() || draft.caseCode || target.caseCode
+                }」`
+              );
+            }
+          } else {
+            clearLiveDraft();
+          }
+        }
+        if (active) {
+          setNotebooks(finalSnap.notebooks);
+          setCases(finalSnap.cases);
+          setTasks(finalSnap.tasks);
+          setLinks(finalSnap.links);
+          setMedia(finalSnap.media);
+        }
+      } finally {
+        if (active) setWorkspaceReady(true);
+      }
+    };
+    void init();
     return () => {
       active = false;
     };
-  }, [reloadWorkspace]);
+  }, []);
 
   // Group tasks, links & media by case
   const tasksByCase = useMemo(() => {
@@ -262,10 +344,14 @@ export default function App() {
     [mediaByCase, selectedCaseId]
   );
 
-  // Auto-sync workspace JSON to bound local Data folder when enabled
+  // Auto-sync workspace JSON to configured local Data path / bound folder when enabled
   useEffect(() => {
-    if (!workspaceReady || !preferences.autoLocalDataSync || !dataDirHandle) return;
+    if (!workspaceReady || !preferences.autoLocalDataSync) return;
     if (notebooks.length === 0 && cases.length === 0) return;
+
+    const dataPath = preferences.dataPathHint.trim();
+    const canUseBridge = localBridge.available && dataPath.length > 0;
+    if (!canUseBridge && !dataDirHandle) return;
 
     const timer = window.setTimeout(() => {
       const json = buildFullWorkspaceBackupJson(
@@ -275,15 +361,38 @@ export default function App() {
         linksByCase,
         mediaByCase
       );
-      void writeFileToDirectory(dataDirHandle, 'casenote-data.json', json).catch(() => {
-        // Permission may require a user gesture in Settings; avoid noisy runtime errors
-      });
-    }, 2000);
+      const timeStr = new Date().toLocaleTimeString('zh-TW', { hour12: false });
+
+      if (canUseBridge) {
+        void writeViaLocalBridge(dataPath, 'casenote-data.json', json).then((res) => {
+          if (res.ok) {
+            setLastDataSyncMsg(`上次自動寫入：${timeStr}（${res.fullPath ?? dataPath}）`);
+          }
+        });
+      }
+
+      if (dataDirHandle) {
+        void queryDirectoryPermission(dataDirHandle)
+          .then((perm) => {
+            if (perm !== 'granted') return;
+            return writeFileToDirectory(dataDirHandle, 'casenote-data.json', json).then(() => {
+              setLastDataSyncMsg(
+                `上次自動寫入：${timeStr}（資料夾：${dataDirHandle.name}/casenote-data.json）`
+              );
+            });
+          })
+          .catch(() => {
+            // Permission may require a user gesture in Settings; avoid noisy runtime errors
+          });
+      }
+    }, 800);
 
     return () => window.clearTimeout(timer);
   }, [
     workspaceReady,
     preferences.autoLocalDataSync,
+    preferences.dataPathHint,
+    localBridge.available,
     dataDirHandle,
     notebooks,
     cases,
@@ -291,6 +400,114 @@ export default function App() {
     linksByCase,
     mediaByCase,
   ]);
+
+  // Periodic automatic backup snapshot & file export to Backup path / folder
+  const backupContextRef = useRef({
+    notebooks,
+    cases,
+    tasksByCase,
+    linksByCase,
+    mediaByCase,
+    backupPathHint: preferences.backupPathHint,
+    localBridgeAvailable: localBridge.available,
+    backupDirHandle,
+  });
+  backupContextRef.current = {
+    notebooks,
+    cases,
+    tasksByCase,
+    linksByCase,
+    mediaByCase,
+    backupPathHint: preferences.backupPathHint,
+    localBridgeAvailable: localBridge.available,
+    backupDirHandle,
+  };
+  const lastAutoBackupDigestRef = useRef<string>('');
+
+  useEffect(() => {
+    if (!workspaceReady) return;
+    const intervalMin = preferences.autoBackupIntervalMin;
+    if (!intervalMin || intervalMin <= 0) return;
+
+    const runAutoBackup = async () => {
+      const ctx = backupContextRef.current;
+      if (ctx.notebooks.length === 0 && ctx.cases.length === 0) return;
+
+      const maxUpdated = ctx.cases.reduce(
+        (max, c) => Math.max(max, getTimestampMillis(c.updatedAt)),
+        0
+      );
+      const taskCount = Object.values(ctx.tasksByCase).reduce((s, arr) => s + arr.length, 0);
+      const linkCount = Object.values(ctx.linksByCase).reduce((s, arr) => s + arr.length, 0);
+      const mediaCount = Object.values(ctx.mediaByCase).reduce((s, arr) => s + arr.length, 0);
+      const digest = `${ctx.notebooks.length}|${ctx.cases.length}|${maxUpdated}|${taskCount}|${linkCount}|${mediaCount}`;
+
+      if (digest === lastAutoBackupDigestRef.current) return;
+
+      const json = buildFullWorkspaceBackupJson(
+        ctx.notebooks,
+        ctx.cases,
+        ctx.tasksByCase,
+        ctx.linksByCase,
+        ctx.mediaByCase
+      );
+
+      const now = new Date();
+      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+        now.getDate()
+      ).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(
+        now.getMinutes()
+      ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+      const filename = `casenote-backup-${stamp}.json`;
+      const timeStr = now.toLocaleTimeString('zh-TW', { hour12: false });
+
+      let wroteSomewhere = false;
+      const backupPath = ctx.backupPathHint.trim();
+      if (ctx.localBridgeAvailable && backupPath) {
+        const res = await writeViaLocalBridge(backupPath, filename, json);
+        if (res.ok) {
+          wroteSomewhere = true;
+          setLastBackupSyncMsg(`上次自動備份：${timeStr}（${res.fullPath ?? filename}）`);
+        }
+      }
+
+      if (ctx.backupDirHandle) {
+        const perm = await queryDirectoryPermission(ctx.backupDirHandle);
+        if (perm === 'granted') {
+          try {
+            await writeFileToDirectory(ctx.backupDirHandle, filename, json);
+            wroteSomewhere = true;
+            setLastBackupSyncMsg(
+              `上次自動備份：${timeStr}（資料夾：${ctx.backupDirHandle.name}/${filename}）`
+            );
+          } catch {
+            // Ignore background permission failure
+          }
+        }
+      }
+
+      await saveLocalBackupSnapshot({
+        id: `auto-${Date.now()}`,
+        createdAt: now.toISOString(),
+        caseCount: ctx.cases.length,
+        notebookCount: ctx.notebooks.length,
+        jsonContent: json,
+      }).catch(() => {});
+
+      if (!wroteSomewhere) {
+        setLastBackupSyncMsg(`上次本機快照自動備份：${timeStr}（已存於內建備份清單）`);
+      }
+
+      lastAutoBackupDigestRef.current = digest;
+    };
+
+    const intervalMs = Math.max(60_000, intervalMin * 60_000);
+    const timer = window.setInterval(() => {
+      void runAutoBackup();
+    }, intervalMs);
+
+    return () => window.clearInterval(timer);
+  }, [workspaceReady, preferences.autoBackupIntervalMin]);
 
   // Sidebar & Tag aggregations (excluding trashed cases from active counts/tags)
   const counts = useMemo(() => {
@@ -1007,6 +1224,7 @@ export default function App() {
             links={selectedCase ? linksByCase[selectedCase.id] ?? [] : []}
             mediaList={activeCaseMedia}
             existingTags={allTags.map((t) => t.tag)}
+            autoSaveIntervalSec={preferences.autoSaveIntervalSec}
             onBackMobile={() => setMobileShowEditor(false)}
             onSaveCase={async (caseId, payload) => {
               await updateCaseDetails(caseId, payload);
@@ -1191,6 +1409,11 @@ export default function App() {
         backupDirHandle={backupDirHandle}
         onChangeDataDirHandle={setDataDirHandle}
         onChangeBackupDirHandle={setBackupDirHandle}
+        localBridge={localBridge}
+        lastDataSyncMsg={lastDataSyncMsg}
+        lastBackupSyncMsg={lastBackupSyncMsg}
+        onNotifyDataWritten={setLastDataSyncMsg}
+        onNotifyBackupWritten={setLastBackupSyncMsg}
         notebooks={notebooks}
         cases={cases}
         tasksByCase={tasksByCase}
@@ -1221,6 +1444,22 @@ export default function App() {
           await reloadWorkspace();
         }}
       />
+
+      {/* Crash-Recovery Draft Restored Toast */}
+      {recoveryNotice && (
+        <div className="fixed bottom-5 left-5 z-50 flex items-center gap-3 px-4 py-2.5 cn-surface border border-emerald-400/60 dark:border-emerald-700/60 rounded-xl shadow-lg text-xs cn-text">
+          <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span className="max-w-[360px] leading-relaxed">{recoveryNotice}</span>
+          <button
+            type="button"
+            onClick={() => setRecoveryNotice(null)}
+            className="p-0.5 cn-text-muted hover:cn-text cursor-pointer shrink-0"
+            aria-label="關閉救回提示"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Undo Trash Toast */}
       {trashToast && (

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  Clock,
   Download,
   FolderCheck,
   FolderOpen,
@@ -10,6 +11,7 @@ import {
   Palette,
   RotateCcw,
   Save,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -32,10 +34,14 @@ import {
   deleteLocalBackupSnapshot,
   listLocalBackupSnapshots,
   pickLocalDirectory,
+  queryDirectoryPermission,
+  requestDirectoryPermission,
   saveDirectoryHandle,
   saveLocalBackupSnapshot,
   writeFileToDirectory,
+  writeViaLocalBridge,
   type LocalBackupEntry,
+  type LocalBridgeStatus,
 } from '../utils/localFsSync';
 import { downloadBlobFile, downloadTextFile } from '../utils/exportCases';
 
@@ -48,6 +54,11 @@ interface SettingsModalProps {
   backupDirHandle: FileSystemDirectoryHandle | null;
   onChangeDataDirHandle: (h: FileSystemDirectoryHandle | null) => void;
   onChangeBackupDirHandle: (h: FileSystemDirectoryHandle | null) => void;
+  localBridge: LocalBridgeStatus;
+  lastDataSyncMsg: string | null;
+  lastBackupSyncMsg: string | null;
+  onNotifyDataWritten: (msg: string) => void;
+  onNotifyBackupWritten: (msg: string) => void;
   notebooks: Notebook[];
   cases: CaseRecord[];
   tasksByCase: Record<string, CaseTask[]>;
@@ -78,6 +89,26 @@ const FONT_OPTIONS: { id: FontFamilyOption; label: string; preview: string }[] =
   { id: 'system', label: '系統預設字體', preview: '原生作業系統字型' },
 ];
 
+const SAVE_INTERVAL_PRESETS = [
+  { sec: 1, label: '1 秒 (即時)' },
+  { sec: 2, label: '2 秒' },
+  { sec: 5, label: '5 秒' },
+  { sec: 10, label: '10 秒' },
+  { sec: 30, label: '30 秒' },
+  { sec: 60, label: '1 分鐘' },
+  { sec: 180, label: '3 分鐘' },
+  { sec: 300, label: '5 分鐘' },
+];
+
+const BACKUP_INTERVAL_PRESETS = [
+  { min: 0, label: '僅手動' },
+  { min: 1, label: '每 1 分鐘' },
+  { min: 5, label: '每 5 分鐘' },
+  { min: 10, label: '每 10 分鐘' },
+  { min: 30, label: '每 30 分鐘' },
+  { min: 60, label: '每 60 分鐘' },
+];
+
 export function SettingsModal({
   open,
   onClose,
@@ -87,6 +118,11 @@ export function SettingsModal({
   backupDirHandle,
   onChangeDataDirHandle,
   onChangeBackupDirHandle,
+  localBridge,
+  lastDataSyncMsg,
+  lastBackupSyncMsg,
+  onNotifyDataWritten,
+  onNotifyBackupWritten,
   notebooks,
   cases,
   tasksByCase,
@@ -99,52 +135,70 @@ export function SettingsModal({
   const [snapshots, setSnapshots] = useState<LocalBackupEntry[]>([]);
   const [busy, setBusy] = useState(false);
 
+  const [dataPerm, setDataPerm] = useState<'granted' | 'prompt' | 'denied' | 'none'>('none');
+  const [backupPerm, setBackupPerm] = useState<'granted' | 'prompt' | 'denied' | 'none'>('none');
+
+  // Custom interval input
+  const [customVal, setCustomVal] = useState<string>('2');
+  const [customUnit, setCustomUnit] = useState<'sec' | 'min'>('sec');
+
   const refreshSnapshots = async () => {
     const list = await listLocalBackupSnapshots();
     setSnapshots(list);
+  };
+
+  const refreshPermissions = async () => {
+    const [dp, bp] = await Promise.all([
+      queryDirectoryPermission(dataDirHandle),
+      queryDirectoryPermission(backupDirHandle),
+    ]);
+    setDataPerm(dp);
+    setBackupPerm(bp);
   };
 
   useEffect(() => {
     if (open) {
       setFsMessage(null);
       void refreshSnapshots();
+      void refreshPermissions();
+      const sec = preferences.autoSaveIntervalSec || 2;
+      if (sec >= 60 && sec % 60 === 0) {
+        setCustomVal(String(sec / 60));
+        setCustomUnit('min');
+      } else {
+        setCustomVal(String(sec));
+        setCustomUnit('sec');
+      }
     }
-  }, [open]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, dataDirHandle, backupDirHandle]);
 
   if (!open) return null;
 
-  const handleBindFolder = async (kind: 'data' | 'backup') => {
-    setFsMessage(null);
-    const res = await pickLocalDirectory(kind);
-    if (res.ok && res.handle) {
-      if (kind === 'data') {
-        onChangeDataDirHandle(res.handle);
-      } else {
-        onChangeBackupDirHandle(res.handle);
-      }
-      setFsMessage({
-        type: 'ok',
-        text: `已綁定${kind === 'data' ? '本機資料' : '本機備份'}資料夾：「${res.folderName}」`,
-      });
-    } else if (res.reason !== 'cancelled' && res.message) {
-      setFsMessage({ type: 'warn', text: res.message });
-    }
+  const makeTimestampStamp = () => {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    const h = String(now.getHours()).padStart(2, '0');
+    const min = String(now.getMinutes()).padStart(2, '0');
+    const s = String(now.getSeconds()).padStart(2, '0');
+    return { now, stamp: `${y}${m}${d}-${h}${min}${s}` };
   };
 
-  const handleClearFolder = async (kind: 'data' | 'backup') => {
-    await saveDirectoryHandle(kind, null);
-    if (kind === 'data') {
-      onChangeDataDirHandle(null);
-    } else {
-      onChangeBackupDirHandle(null);
-    }
+  const handleApplyCustomInterval = () => {
+    const n = Math.max(1, Math.round(Number(customVal) || 1));
+    const sec = customUnit === 'min' ? Math.min(3600, n * 60) : Math.min(3600, n);
+    onUpdatePreferences({ ...preferences, autoSaveIntervalSec: sec });
     setFsMessage({
       type: 'ok',
-      text: `已解除${kind === 'data' ? '本機資料' : '本機備份'}資料夾綁定`,
+      text: `已設定編輯時每 ${
+        sec >= 60 && sec % 60 === 0 ? `${sec / 60} 分鐘` : `${sec} 秒`
+      } 自動儲存一次（並全程開啟即時防當機草稿保護）。`,
     });
   };
 
-  const handleWriteDataNow = async () => {
+  const handleWriteDataNow = async (overrideHandle?: FileSystemDirectoryHandle | null) => {
     setBusy(true);
     setFsMessage(null);
     try {
@@ -155,17 +209,33 @@ export function SettingsModal({
         linksByCase,
         mediaByCase
       );
-      if (dataDirHandle) {
-        await writeFileToDirectory(dataDirHandle, 'casenote-data.json', json);
-        setFsMessage({
-          type: 'ok',
-          text: `已將最新資料寫入「${dataDirHandle.name}/casenote-data.json」`,
-        });
+      const handle = overrideHandle ?? dataDirHandle;
+      const targetPath = preferences.dataPathHint.trim();
+      const wroteMessages: string[] = [];
+
+      if (localBridge.available && targetPath) {
+        const res = await writeViaLocalBridge(targetPath, 'casenote-data.json', json);
+        if (!res.ok) {
+          throw new Error(res.error || '本機資料路徑寫入失敗');
+        }
+        wroteMessages.push(res.fullPath || `${targetPath}/casenote-data.json`);
+      }
+
+      if (handle) {
+        await writeFileToDirectory(handle, 'casenote-data.json', json);
+        setDataPerm('granted');
+        wroteMessages.push(`授權資料夾「${handle.name}/casenote-data.json」`);
+      }
+
+      if (wroteMessages.length > 0) {
+        const msg = `已寫入資料至：${wroteMessages.join(' 與 ')}`;
+        onNotifyDataWritten(msg);
+        setFsMessage({ type: 'ok', text: msg });
       } else {
         downloadTextFile('casenote-data.json', json, 'application/json;charset=utf-8');
         setFsMessage({
-          type: 'ok',
-          text: '已下載資料檔 casenote-data.json（若要直接寫入資料夾，請先指定本機資料夾）',
+          type: 'warn',
+          text: '尚未設定本機寫入資料夾（或尚未以啟動器開啟），已改為下載 casenote-data.json 至瀏覽器下載資料夾。',
         });
       }
     } catch (err) {
@@ -178,7 +248,7 @@ export function SettingsModal({
     }
   };
 
-  const handleCreateBackupNow = async () => {
+  const handleCreateBackupNow = async (overrideHandle?: FileSystemDirectoryHandle | null) => {
     setBusy(true);
     setFsMessage(null);
     try {
@@ -189,12 +259,7 @@ export function SettingsModal({
         linksByCase,
         mediaByCase
       );
-      const now = new Date();
-      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
-        now.getDate()
-      ).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(
-        now.getMinutes()
-      ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+      const { now, stamp } = makeTimestampStamp();
       const filename = `casenote-backup-${stamp}.json`;
 
       // Always save a snapshot into IndexedDB local backup history
@@ -207,12 +272,28 @@ export function SettingsModal({
       });
       await refreshSnapshots();
 
-      if (backupDirHandle) {
-        await writeFileToDirectory(backupDirHandle, filename, json);
-        setFsMessage({
-          type: 'ok',
-          text: `已建立備份至「${backupDirHandle.name}/${filename}」與本機快照紀錄`,
-        });
+      const handle = overrideHandle ?? backupDirHandle;
+      const targetPath = preferences.backupPathHint.trim();
+      const wroteMessages: string[] = [];
+
+      if (localBridge.available && targetPath) {
+        const res = await writeViaLocalBridge(targetPath, filename, json);
+        if (!res.ok) {
+          throw new Error(res.error || '本機備份路徑寫入失敗');
+        }
+        wroteMessages.push(res.fullPath || `${targetPath}/${filename}`);
+      }
+
+      if (handle) {
+        await writeFileToDirectory(handle, filename, json);
+        setBackupPerm('granted');
+        wroteMessages.push(`授權備份夾「${handle.name}/${filename}」`);
+      }
+
+      if (wroteMessages.length > 0) {
+        const msg = `已建立備份至：${wroteMessages.join(' 與 ')}`;
+        onNotifyBackupWritten(msg);
+        setFsMessage({ type: 'ok', text: `${msg}（同時保留於本機快照紀錄）` });
       } else {
         downloadTextFile(filename, json, 'application/json;charset=utf-8');
         setFsMessage({
@@ -228,6 +309,57 @@ export function SettingsModal({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleBindFolder = async (kind: 'data' | 'backup') => {
+    setFsMessage(null);
+    const res = await pickLocalDirectory(kind);
+    if (res.ok && res.handle) {
+      if (kind === 'data') {
+        onChangeDataDirHandle(res.handle);
+        if (!preferences.autoLocalDataSync) {
+          onUpdatePreferences({ ...preferences, autoLocalDataSync: true });
+        }
+        await handleWriteDataNow(res.handle);
+      } else {
+        onChangeBackupDirHandle(res.handle);
+        await handleCreateBackupNow(res.handle);
+      }
+    } else if (res.reason !== 'cancelled' && res.message) {
+      setFsMessage({ type: 'warn', text: res.message });
+    }
+  };
+
+  const handleReauthorize = async (kind: 'data' | 'backup') => {
+    const handle = kind === 'data' ? dataDirHandle : backupDirHandle;
+    if (!handle) return;
+    const granted = await requestDirectoryPermission(handle);
+    if (granted) {
+      if (kind === 'data') {
+        setDataPerm('granted');
+        await handleWriteDataNow(handle);
+      } else {
+        setBackupPerm('granted');
+        await handleCreateBackupNow(handle);
+      }
+    } else {
+      setFsMessage({ type: 'warn', text: '瀏覽器未授予資料夾寫入權限，請再試一次或改選資料夾。' });
+    }
+  };
+
+  const handleClearFolder = async (kind: 'data' | 'backup') => {
+    await saveDirectoryHandle(kind, null);
+    if (kind === 'data') {
+      onChangeDataDirHandle(null);
+      setDataPerm('none');
+    } else {
+      onChangeBackupDirHandle(null);
+      setBackupPerm('none');
+    }
+    setFsMessage({
+      type: 'ok',
+      text: `已解除${kind === 'data' ? '瀏覽器資料' : '瀏覽器備份'}資料夾授權綁定`,
+    });
   };
 
   const handleDownloadPortableZip = () => {
@@ -281,7 +413,7 @@ export function SettingsModal({
                 }`}
               >
                 <HardDrive className="w-3.5 h-3.5" />
-                本機資料與備份路徑
+                自動存檔、資料與備份路徑
               </button>
             </div>
           </div>
@@ -480,24 +612,153 @@ export function SettingsModal({
                   }`}
                 >
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span className="leading-relaxed">{fsMessage.text}</span>
+                  <span className="leading-relaxed break-all">{fsMessage.text}</span>
                 </div>
               )}
 
-              {/* Portable Desktop Notice & One-click ZIP */}
-              <div className="p-4 rounded-xl border cn-border cn-surface-alt flex items-center justify-between gap-3 flex-wrap">
-                <div>
-                  <div className="text-sm font-semibold cn-text">
-                    單機免登入桌機攜帶版（本機 IndexedDB 儲存）
+              {/* Auto-Save & Crash Protection Section */}
+              <div className="p-4 rounded-xl border cn-border cn-surface-alt space-y-3.5">
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div className="flex items-start gap-2">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div>
+                      <h3 className="text-sm font-semibold cn-text">
+                        即時編輯防護與自動儲存週期
+                      </h3>
+                      <p className="text-xs cn-text-muted mt-0.5">
+                        輸入時同步留存防當機草稿，並在切換案件、關閉分頁或到達設定秒數/分鐘時自動寫入保存。
+                      </p>
+                    </div>
                   </div>
-                  <p className="text-xs cn-text-muted mt-0.5">
-                    無須網路與帳密登入即可使用；可一鍵打包工作區資料、附圖與備份為 ZIP 封存檔方便跨電腦攜帶。
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold cn-text-secondary mb-2">
+                    <Clock className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
+                    停止輸入後自動寫入間隔（目前：
+                    <span className="cn-accent-text">
+                      每{' '}
+                      {preferences.autoSaveIntervalSec >= 60 &&
+                      preferences.autoSaveIntervalSec % 60 === 0
+                        ? `${preferences.autoSaveIntervalSec / 60} 分鐘`
+                        : `${preferences.autoSaveIntervalSec} 秒`}
+                    </span>
+                    ）
+                  </label>
+                  <div className="flex flex-wrap gap-1.5 mb-2.5">
+                    {SAVE_INTERVAL_PRESETS.map((preset) => {
+                      const active = preferences.autoSaveIntervalSec === preset.sec;
+                      return (
+                        <button
+                          key={preset.sec}
+                          type="button"
+                          onClick={() => {
+                            onUpdatePreferences({ ...preferences, autoSaveIntervalSec: preset.sec });
+                            if (preset.sec >= 60 && preset.sec % 60 === 0) {
+                              setCustomVal(String(preset.sec / 60));
+                              setCustomUnit('min');
+                            } else {
+                              setCustomVal(String(preset.sec));
+                              setCustomUnit('sec');
+                            }
+                          }}
+                          className={`px-2.5 py-1 text-xs rounded-md border transition-colors cursor-pointer ${
+                            active
+                              ? 'cn-accent-soft border-current font-semibold'
+                              : 'cn-surface cn-border cn-text-secondary hover:opacity-90'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Custom sec/min input */}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs cn-text-muted">自訂頻率：每</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={customVal}
+                      onChange={(e) => setCustomVal(e.target.value)}
+                      className="w-16 px-2 py-1 text-xs font-mono cn-surface border cn-border rounded-md cn-text focus:outline-none"
+                    />
+                    <select
+                      value={customUnit}
+                      onChange={(e) => setCustomUnit(e.target.value as 'sec' | 'min')}
+                      className="px-2 py-1 text-xs cn-surface border cn-border rounded-md cn-text focus:outline-none cursor-pointer"
+                    >
+                      <option value="sec">秒</option>
+                      <option value="min">分鐘</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleApplyCustomInterval}
+                      className="px-3 py-1 text-xs font-medium cn-surface border cn-border cn-text rounded-md hover:opacity-90 cursor-pointer"
+                    >
+                      套用
+                    </button>
+                  </div>
+                </div>
+
+                {/* Auto Backup Interval */}
+                <div className="pt-2 border-t cn-border">
+                  <label className="block text-xs font-semibold cn-text-secondary mb-2">
+                    定時自動產生備份檔至備份路徑
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {BACKUP_INTERVAL_PRESETS.map((preset) => {
+                      const active = preferences.autoBackupIntervalMin === preset.min;
+                      return (
+                        <button
+                          key={preset.min}
+                          type="button"
+                          onClick={() =>
+                            onUpdatePreferences({
+                              ...preferences,
+                              autoBackupIntervalMin: preset.min,
+                            })
+                          }
+                          className={`px-2.5 py-1 text-xs rounded-md border transition-colors cursor-pointer ${
+                            active
+                              ? 'cn-accent-soft border-current font-semibold'
+                              : 'cn-surface cn-border cn-text-secondary hover:opacity-90'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Bridge Connection Banner */}
+              <div
+                className={`p-3.5 rounded-xl border text-xs flex items-start justify-between gap-3 flex-wrap ${
+                  localBridge.available
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
+                    : 'cn-surface-alt cn-border cn-text-secondary'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold">
+                    {localBridge.available
+                      ? '本機桌面硬碟直寫模式已啟用（透過啟動器執行）'
+                      : '目前為純瀏覽器模式（無本機桌面橋接服務）'}
+                  </div>
+                  <p className="mt-0.5 opacity-90 leading-relaxed break-all">
+                    {localBridge.available
+                      ? `可直接指定電腦上的絕對路徑（如 D:\\CaseNote\\Data），系統會自動建立資料夾並寫入檔案。程式目錄：${localBridge.appDir}`
+                      : '請使用下方「選擇本機資料夾」按鈕綁定資料夾（需在瀏覽器授權寫入），或以「啟動案卷筆記.bat」開啟即可直接依路徑寫入本機硬碟。'}
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleDownloadPortableZip}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Package className="w-3.5 h-3.5" />
                   打包工作區資料 (.zip)
@@ -510,7 +771,7 @@ export function SettingsModal({
                   <div>
                     <h3 className="text-sm font-semibold cn-text">1. 本機「資料」儲存位置</h3>
                     <p className="text-xs cn-text-muted mt-0.5">
-                      指定本機工作資料夾（寫入 <code className="font-mono">casenote-data.json</code>）
+                      自動將最新工作區寫入 <code className="font-mono">casenote-data.json</code>
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -520,7 +781,7 @@ export function SettingsModal({
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer whitespace-nowrap"
                     >
                       <FolderOpen className="w-3.5 h-3.5" />
-                      {dataDirHandle ? '更換資料夾' : '選擇本機資料夾'}
+                      {dataDirHandle ? '更換授權資料夾' : '選擇本機資料夾'}
                     </button>
                     {dataDirHandle && (
                       <button
@@ -535,29 +796,65 @@ export function SettingsModal({
                 </div>
 
                 {dataDirHandle && (
-                  <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
-                    <FolderCheck className="w-4 h-4 shrink-0" />
-                    <span>目前綁定本機資料夾：{dataDirHandle.name}</span>
+                  <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                    <span
+                      className={`inline-flex items-center gap-1.5 font-medium ${
+                        dataPerm === 'granted'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      <FolderCheck className="w-4 h-4 shrink-0" />
+                      瀏覽器授權資料夾：{dataDirHandle.name}（
+                      {dataPerm === 'granted' ? '已授權寫入' : '重啟後需重新點擊授權寫入'}）
+                    </span>
+                    {dataPerm !== 'granted' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleReauthorize('data')}
+                        className="px-2.5 py-1 text-xs font-semibold text-amber-800 bg-amber-100 hover:bg-amber-200 dark:text-amber-200 dark:bg-amber-900/50 rounded-md cursor-pointer"
+                      >
+                        點擊重新授權並寫入
+                      </button>
+                    )}
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="space-y-2 pt-1">
                   <div>
-                    <label className="block text-[11px] font-medium cn-text-muted mb-1">
-                      自訂資料路徑備忘（選填，方便管理對應電腦路徑）
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] font-medium cn-text-muted">
+                        本機資料夾實體路徑{localBridge.available ? '（修改後點擊立即寫入即可自動建檔）' : '（僅於桌面啟動器模式直寫）'}
+                      </label>
+                      {localBridge.available && localBridge.defaultDataDir && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdatePreferences({
+                              ...preferences,
+                              dataPathHint: localBridge.defaultDataDir,
+                            })
+                          }
+                          className="text-[11px] cn-accent-text hover:underline cursor-pointer"
+                        >
+                          帶入程式旁預設路徑
+                        </button>
+                      )}
+                    </div>
                     <input
                       type="text"
                       value={preferences.dataPathHint}
                       onChange={(e) =>
                         onUpdatePreferences({ ...preferences, dataPathHint: e.target.value })
                       }
-                      placeholder="例如：D:\CaseNote\Data"
+                      placeholder={
+                        localBridge.defaultDataDir || '例如：D:\\CaseNote\\Data'
+                      }
                       className="w-full px-3 py-1.5 text-xs font-mono cn-surface border cn-border rounded-lg cn-text focus:outline-none"
                     />
                   </div>
-                  <div className="flex items-end justify-between gap-2">
-                    <label className="flex items-center gap-2 text-xs cn-text-secondary cursor-pointer pb-1.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <label className="flex items-center gap-2 text-xs cn-text-secondary cursor-pointer">
                       <input
                         type="checkbox"
                         checked={preferences.autoLocalDataSync}
@@ -568,21 +865,24 @@ export function SettingsModal({
                           })
                         }
                       />
-                      <span>案件變更時自動寫入本機資料夾</span>
+                      <span>案件儲存或變更後自動同步寫入資料路徑</span>
                     </label>
-                  </div>
-                </div>
 
-                <div className="pt-1">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleWriteDataNow()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cn-surface border cn-border cn-text rounded-lg hover:opacity-90 cursor-pointer"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    立即輸出資料檔至本機路徑
-                  </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleWriteDataNow()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cn-surface border cn-border cn-text rounded-lg hover:opacity-90 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      立即寫入資料檔
+                    </button>
+                  </div>
+                  {lastDataSyncMsg && (
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-300 break-all">
+                      {lastDataSyncMsg}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -592,7 +892,7 @@ export function SettingsModal({
                   <div>
                     <h3 className="text-sm font-semibold cn-text">2. 本機「備份」儲存位置</h3>
                     <p className="text-xs cn-text-muted mt-0.5">
-                      獨立指定備份資料夾，每次建立含時間戳記的完整備份檔（可與資料目錄分開存放）
+                      獨立指定備份資料夾，建立含時間戳記的完整備份檔（可與資料目錄分開存放）
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -602,7 +902,7 @@ export function SettingsModal({
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer whitespace-nowrap"
                     >
                       <FolderOpen className="w-3.5 h-3.5" />
-                      {backupDirHandle ? '更換備份夾' : '選擇本機備份夾'}
+                      {backupDirHandle ? '更換授權備份夾' : '選擇本機備份夾'}
                     </button>
                     {backupDirHandle && (
                       <button
@@ -617,28 +917,64 @@ export function SettingsModal({
                 </div>
 
                 {backupDirHandle && (
-                  <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
-                    <FolderCheck className="w-4 h-4 shrink-0" />
-                    <span>目前綁定備份資料夾：{backupDirHandle.name}</span>
+                  <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                    <span
+                      className={`inline-flex items-center gap-1.5 font-medium ${
+                        backupPerm === 'granted'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
+                      <FolderCheck className="w-4 h-4 shrink-0" />
+                      瀏覽器授權備份夾：{backupDirHandle.name}（
+                      {backupPerm === 'granted' ? '已授權寫入' : '重啟後需重新點擊授權寫入'}）
+                    </span>
+                    {backupPerm !== 'granted' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleReauthorize('backup')}
+                        className="px-2.5 py-1 text-xs font-semibold text-amber-800 bg-amber-100 hover:bg-amber-200 dark:text-amber-200 dark:bg-amber-900/50 rounded-md cursor-pointer"
+                      >
+                        點擊重新授權並備份
+                      </button>
+                    )}
                   </div>
                 )}
 
                 <div>
-                  <label className="block text-[11px] font-medium cn-text-muted mb-1">
-                    自訂備份路徑備忘（選填）
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="text-[11px] font-medium cn-text-muted">
+                      本機備份夾實體路徑{localBridge.available ? '（立即寫入與定時備份目標）' : '（僅於桌面啟動器模式直寫）'}
+                    </label>
+                    {localBridge.available && localBridge.defaultBackupDir && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdatePreferences({
+                            ...preferences,
+                            backupPathHint: localBridge.defaultBackupDir,
+                          })
+                        }
+                        className="text-[11px] cn-accent-text hover:underline cursor-pointer"
+                      >
+                        帶入程式旁預設路徑
+                      </button>
+                    )}
+                  </div>
                   <input
                     type="text"
                     value={preferences.backupPathHint}
                     onChange={(e) =>
                       onUpdatePreferences({ ...preferences, backupPathHint: e.target.value })
                     }
-                    placeholder="例如：E:\Backups\CaseNote"
+                    placeholder={
+                      localBridge.defaultBackupDir || '例如：E:\\Backups\\CaseNote'
+                    }
                     className="w-full px-3 py-1.5 text-xs font-mono cn-surface border cn-border rounded-lg cn-text focus:outline-none"
                   />
                 </div>
 
-                <div className="pt-1">
+                <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
                   <button
                     type="button"
                     disabled={busy}
@@ -646,8 +982,13 @@ export function SettingsModal({
                     className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    立即建立本機備份快照（{cases.length} 筆案件）
+                    立即建立本機備份（{cases.length} 筆案件）
                   </button>
+                  {lastBackupSyncMsg && (
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-300 break-all">
+                      {lastBackupSyncMsg}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -730,7 +1071,7 @@ export function SettingsModal({
                   </div>
                 ) : (
                   <p className="text-xs cn-text-muted">
-                    尚未建立本機備份快照。點擊上方「立即建立本機備份快照」即可留存歷史還原點。
+                    尚未建立本機備份快照。點擊上方「立即建立本機備份」即可留存歷史還原點。
                   </p>
                 )}
               </div>

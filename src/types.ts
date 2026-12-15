@@ -97,6 +97,8 @@ export interface UserPreferences {
   fontSize: number; // 13 | 15 | 17 | 19
   lineHeight: number; // 1.5 | 1.65 | 1.85
   autoLocalDataSync: boolean;
+  autoSaveIntervalSec: number; // 1 ~ 3600 seconds
+  autoBackupIntervalMin: number; // 0 = manual only, else minutes
   dataPathHint: string;
   backupPathHint: string;
 }
@@ -107,7 +109,9 @@ export const DEFAULT_PREFERENCES: UserPreferences = {
   fontFamily: 'sans',
   fontSize: 15,
   lineHeight: 1.65,
-  autoLocalDataSync: false,
+  autoLocalDataSync: true,
+  autoSaveIntervalSec: 2,
+  autoBackupIntervalMin: 10,
   dataPathHint: '',
   backupPathHint: '',
 };

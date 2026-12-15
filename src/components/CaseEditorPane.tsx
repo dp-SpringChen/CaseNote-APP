@@ -33,6 +33,7 @@ import type {
 import { SCHEMA_LIMITS } from '../types';
 import { formatTimestamp } from '../utils/exportCases';
 import { compressImageFile } from '../utils/imageCompress';
+import { clearLiveDraft, saveLiveDraft } from '../utils/localFsSync';
 
 interface CaseEditorPaneProps {
   selectedCase: CaseRecord | null;
@@ -41,6 +42,7 @@ interface CaseEditorPaneProps {
   links: CaseLink[];
   mediaList: CaseMedia[];
   existingTags: string[];
+  autoSaveIntervalSec: number;
   onBackMobile: () => void;
   onSaveCase: (
     caseId: string,
@@ -82,6 +84,7 @@ export function CaseEditorPane({
   links,
   mediaList,
   existingTags,
+  autoSaveIntervalSec,
   onBackMobile,
   onSaveCase,
   onMoveNotebook,
@@ -134,11 +137,71 @@ export function CaseEditorPane({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeCaseIdRef = useRef<string | null>(null);
+  const latestDraftRef = useRef<{
+    caseId: string;
+    fallbackCode: string;
+    title: string;
+    customerIssue: string;
+    caseCode: string;
+    content: string;
+    tags: string[];
+    priority: CasePriority;
+    dirty: boolean;
+    readOnly: boolean;
+  } | null>(null);
+  const onSaveCaseRef = useRef(onSaveCase);
+  onSaveCaseRef.current = onSaveCase;
 
-  // Sync draft state when switching cases
+  const isArchived = selectedCase?.status === 'archived';
+  const isTrashed = selectedCase?.status === 'trashed';
+  const isReadOnly = isArchived || isTrashed;
+
+  const hasUnsavedChanges =
+    selectedCase !== null &&
+    (title !== selectedCase.title ||
+      customerIssue !== (selectedCase.customerIssue ?? '') ||
+      caseCode !== selectedCase.caseCode ||
+      content !== selectedCase.content ||
+      priority !== selectedCase.priority ||
+      JSON.stringify(tags) !== JSON.stringify(selectedCase.tags));
+
+  // Keep latest draft snapshot ref updated synchronously for switch/unload flushes
+  if (selectedCase && activeCaseIdRef.current === selectedCase.id) {
+    latestDraftRef.current = {
+      caseId: selectedCase.id,
+      fallbackCode: selectedCase.caseCode,
+      title,
+      customerIssue,
+      caseCode,
+      content,
+      tags,
+      priority,
+      dirty: hasUnsavedChanges,
+      readOnly: isReadOnly,
+    };
+  }
+
+  // Sync draft state when switching cases (flushing any unsaved changes from previous case first)
   useEffect(() => {
+    const prev = latestDraftRef.current;
+    if (prev && prev.dirty && !prev.readOnly && (!selectedCase || prev.caseId !== selectedCase.id)) {
+      void onSaveCaseRef
+        .current(prev.caseId, {
+          title: prev.title.trim(),
+          customerIssue: prev.customerIssue,
+          caseCode: prev.caseCode.trim() || prev.fallbackCode,
+          content: prev.content,
+          tags: prev.tags,
+          priority: prev.priority,
+        })
+        .then(() => {
+          clearLiveDraft(prev.caseId);
+        });
+    }
+
     if (!selectedCase) {
       activeCaseIdRef.current = null;
+      latestDraftRef.current = null;
       return;
     }
     const switchedCase = activeCaseIdRef.current !== selectedCase.id;
@@ -167,22 +230,10 @@ export function CaseEditorPane({
     }
   }, [selectedCase]);
 
-  const isArchived = selectedCase?.status === 'archived';
-  const isTrashed = selectedCase?.status === 'trashed';
-  const isReadOnly = isArchived || isTrashed;
-
-  const hasUnsavedChanges =
-    selectedCase !== null &&
-    (title !== selectedCase.title ||
-      customerIssue !== (selectedCase.customerIssue ?? '') ||
-      caseCode !== selectedCase.caseCode ||
-      content !== selectedCase.content ||
-      priority !== selectedCase.priority ||
-      JSON.stringify(tags) !== JSON.stringify(selectedCase.tags));
-
   const commitSave = async () => {
     if (!selectedCase || isReadOnly) return;
     if (!hasUnsavedChanges) {
+      clearLiveDraft(selectedCase.id);
       setSaveState('saved');
       return;
     }
@@ -196,6 +247,7 @@ export function CaseEditorPane({
         tags,
         priority,
       });
+      clearLiveDraft(selectedCase.id);
       setSaveState('saved');
     } catch (err) {
       setSaveState('dirty');
@@ -203,18 +255,75 @@ export function CaseEditorPane({
     }
   };
 
-  // Debounced auto-save (>= 1.2s)
+  // Synchronous keystroke crash-recovery mirror + configurable auto-save timer
   useEffect(() => {
     if (!selectedCase || isReadOnly || !hasUnsavedChanges) {
       return;
     }
     setSaveState('dirty');
+    saveLiveDraft({
+      caseId: selectedCase.id,
+      title: title.trim(),
+      customerIssue,
+      caseCode: caseCode.trim() || selectedCase.caseCode,
+      content,
+      tags,
+      priority,
+      updatedAt: Date.now(),
+    });
+
+    const delayMs = Math.max(400, Math.min(3600_000, (autoSaveIntervalSec || 2) * 1000));
     const timer = window.setTimeout(() => {
       void commitSave();
-    }, 1200);
+    }, delayMs);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [title, customerIssue, caseCode, content, tags, priority, selectedCase?.id]);
+  }, [title, customerIssue, caseCode, content, tags, priority, selectedCase?.id, autoSaveIntervalSec]);
+
+  // Flush unsaved edits immediately when tab hides or browser closes
+  useEffect(() => {
+    const flushNow = () => {
+      const d = latestDraftRef.current;
+      if (!d || !d.dirty || d.readOnly) return;
+      saveLiveDraft({
+        caseId: d.caseId,
+        title: d.title.trim(),
+        customerIssue: d.customerIssue,
+        caseCode: d.caseCode.trim() || d.fallbackCode,
+        content: d.content,
+        tags: d.tags,
+        priority: d.priority,
+        updatedAt: Date.now(),
+      });
+      void onSaveCaseRef
+        .current(d.caseId, {
+          title: d.title.trim(),
+          customerIssue: d.customerIssue,
+          caseCode: d.caseCode.trim() || d.fallbackCode,
+          content: d.content,
+          tags: d.tags,
+          priority: d.priority,
+        })
+        .then(() => {
+          clearLiveDraft(d.caseId);
+        });
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushNow();
+      }
+    };
+
+    window.addEventListener('beforeunload', flushNow);
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', flushNow);
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   // Ctrl+S / Cmd+S manual save shortcut
   useEffect(() => {
@@ -459,7 +568,11 @@ export function CaseEditorPane({
                   ? 'cn-accent-soft'
                   : 'cn-text-muted hover:cn-text'
               }`}
-              title="立即保存（Ctrl+S）"
+              title={`立即保存（Ctrl+S）｜目前設定每 ${
+                autoSaveIntervalSec >= 60 && autoSaveIntervalSec % 60 === 0
+                  ? `${autoSaveIntervalSec / 60} 分鐘`
+                  : `${autoSaveIntervalSec} 秒`
+              }自動寫入，並已開啟即時防當機草稿保護`}
             >
               {saveState === 'saving' ? (
                 <>
@@ -474,7 +587,11 @@ export function CaseEditorPane({
               ) : (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  已保存
+                  已即時保存（
+                  {autoSaveIntervalSec >= 60 && autoSaveIntervalSec % 60 === 0
+                    ? `${autoSaveIntervalSec / 60}分`
+                    : `${autoSaveIntervalSec}秒`}
+                  ）
                 </>
               )}
             </button>
