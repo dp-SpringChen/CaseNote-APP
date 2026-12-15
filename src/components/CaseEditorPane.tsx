@@ -6,7 +6,9 @@ import {
   ArrowUp,
   Check,
   CheckCircle2,
+  ClipboardPaste,
   Clock,
+  Copy,
   Download,
   Edit2,
   ExternalLink,
@@ -132,7 +134,9 @@ export function CaseEditorPane({
   const [imageCaptionInput, setImageCaptionInput] = useState('');
   const [mediaBusy, setMediaBusy] = useState(false);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
+  const [headerClipboardNotice, setHeaderClipboardNotice] = useState<string | null>(null);
 
+  const caseCodeInputRef = useRef<HTMLInputElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -220,6 +224,7 @@ export function CaseEditorPane({
       setShowLinkForm(false);
       setShowImageUrlForm(false);
       setMediaNotice(null);
+      setHeaderClipboardNotice(null);
 
       // Auto-focus subject input when opening a newly created blank case
       if (!selectedCase.title.trim() && !initialIssue.trim() && !selectedCase.content.trim()) {
@@ -350,6 +355,133 @@ export function CaseEditorPane({
       </main>
     );
   }
+
+  const isDefaultAutoCode = (val: string) => /^CASE-(?:\d{4}-)?\d+$/i.test(val.trim());
+
+  const showHeaderNotice = (msg: string) => {
+    setHeaderClipboardNotice(msg);
+    window.setTimeout(() => {
+      setHeaderClipboardNotice((prev) => (prev === msg ? null : prev));
+    }, 2800);
+  };
+
+  const handleClearCaseCode = () => {
+    if (isReadOnly) return;
+    setCaseCode('');
+    requestAnimationFrame(() => {
+      caseCodeInputRef.current?.focus();
+    });
+  };
+
+  const handlePasteCaseCode = async () => {
+    if (isReadOnly) return;
+    try {
+      const raw = await navigator.clipboard?.readText();
+      if (typeof raw !== 'string') throw new Error('clipboard_unavailable');
+      const cleaned = raw.trim().replace(/\r?\n/g, '').slice(0, SCHEMA_LIMITS.CASE_CODE_MAX);
+      if (!cleaned) {
+        showHeaderNotice('剪貼簿目前沒有文字內容');
+        return;
+      }
+      setCaseCode(cleaned);
+      requestAnimationFrame(() => {
+        caseCodeInputRef.current?.focus();
+      });
+    } catch {
+      setCaseCode('');
+      requestAnimationFrame(() => {
+        caseCodeInputRef.current?.focus();
+      });
+      showHeaderNotice('已清空立案編號，請按 Ctrl+V 直接貼上');
+    }
+  };
+
+  const handleClearTitle = () => {
+    if (isReadOnly) return;
+    setTitle('');
+    requestAnimationFrame(() => {
+      titleInputRef.current?.focus();
+    });
+  };
+
+  const handlePrefixCaseCodeToTitle = () => {
+    if (isReadOnly || !selectedCase) return;
+    const activeCode = (caseCode.trim() || selectedCase.caseCode).trim();
+    if (!activeCode) return;
+    const prefix = `${activeCode}-`;
+    const trimmedTitle = title.trim();
+
+    let nextTitle = '';
+    if (!trimmedTitle || trimmedTitle === '新立案案件' || trimmedTitle === '未命名立案') {
+      nextTitle = prefix;
+    } else if (trimmedTitle.startsWith(prefix)) {
+      nextTitle = trimmedTitle;
+    } else if (selectedCase.caseCode && trimmedTitle.startsWith(`${selectedCase.caseCode}-`)) {
+      nextTitle = `${prefix}${trimmedTitle.slice(selectedCase.caseCode.length + 1)}`;
+    } else {
+      nextTitle = `${prefix}${trimmedTitle}`;
+    }
+
+    const clamped = nextTitle.slice(0, SCHEMA_LIMITS.CASE_TITLE_MAX);
+    setTitle(clamped);
+    requestAnimationFrame(() => {
+      const el = titleInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(clamped.length, clamped.length);
+      }
+    });
+  };
+
+  const handlePasteTitle = async () => {
+    if (isReadOnly || !selectedCase) return;
+    const activeCode = (caseCode.trim() || selectedCase.caseCode).trim();
+    const prefix = `${activeCode}-`;
+
+    try {
+      const raw = await navigator.clipboard?.readText();
+      if (typeof raw !== 'string') throw new Error('clipboard_unavailable');
+      const pasted = raw.trim().replace(/\r?\n/g, ' ');
+      if (!pasted) {
+        showHeaderNotice('剪貼簿目前沒有文字內容');
+        return;
+      }
+
+      let nextTitle = pasted;
+      if (
+        (title === prefix || title.endsWith('-')) &&
+        !pasted.startsWith(prefix) &&
+        !(activeCode && pasted.startsWith(`${activeCode}-`))
+      ) {
+        nextTitle = `${title}${pasted}`;
+      }
+
+      const clamped = nextTitle.slice(0, SCHEMA_LIMITS.CASE_TITLE_MAX);
+      setTitle(clamped);
+      requestAnimationFrame(() => {
+        const el = titleInputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(clamped.length, clamped.length);
+        }
+      });
+    } catch {
+      if (!title.endsWith('-')) {
+        setTitle('');
+      }
+      requestAnimationFrame(() => {
+        const el = titleInputRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+      showHeaderNotice(
+        title.endsWith('-') ? '請按 Ctrl+V 將料號貼在「-」後方' : '已清空主旨，請按 Ctrl+V 直接貼上'
+      );
+    }
+  };
 
   const handleInsertTimestamp = () => {
     if (isReadOnly) return;
@@ -713,17 +845,55 @@ export function CaseEditorPane({
         <div className="max-w-3xl mx-auto space-y-6">
           {/* Case Code & Timestamps */}
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs cn-text-muted">
-            <div className="flex items-center gap-2">
-              <span className="cn-text-secondary font-medium">立案編號</span>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="cn-text-secondary font-medium mr-0.5">立案編號</span>
               <input
+                ref={caseCodeInputRef}
                 type="text"
                 disabled={isReadOnly}
                 maxLength={SCHEMA_LIMITS.CASE_CODE_MAX}
                 value={caseCode}
+                onFocus={() => {
+                  if (!isReadOnly && isDefaultAutoCode(caseCode)) {
+                    setCaseCode('');
+                  }
+                }}
                 onChange={(e) => setCaseCode(e.target.value)}
-                onBlur={() => void commitSave()}
-                className="font-mono tabular-nums font-semibold cn-text cn-surface-alt border cn-border rounded px-2 py-0.5 w-36 focus:outline-none disabled:bg-transparent disabled:border-transparent"
+                onBlur={() => {
+                  if (!caseCode.trim()) {
+                    setCaseCode(selectedCase.caseCode);
+                  }
+                  void commitSave();
+                }}
+                placeholder="輸入或貼上立案編號..."
+                className="font-mono tabular-nums font-semibold cn-text cn-surface-alt border cn-border rounded px-2.5 py-1 w-40 focus:outline-none focus:cn-surface disabled:bg-transparent disabled:border-transparent"
               />
+              {!isReadOnly && (
+                <>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handlePasteCaseCode()}
+                    title="清空並從剪貼簿貼上立案編號"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium cn-text-secondary cn-surface-alt border cn-border hover:cn-text rounded transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <ClipboardPaste className="w-3 h-3 cn-accent-text" />
+                    貼上
+                  </button>
+                  {caseCode && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleClearCaseCode}
+                      title="清空立案編號以便輸入或貼上"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-1 text-[11px] font-medium cn-text-muted hover:cn-text cn-surface-alt border cn-border rounded transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <X className="w-3 h-3" />
+                      清空
+                    </button>
+                  )}
+                </>
+              )}
             </div>
 
             <div className="flex items-center gap-3 font-mono tabular-nums">
@@ -734,7 +904,53 @@ export function CaseEditorPane({
           </div>
 
           {/* Subject (主旨) */}
-          <div>
+          <div className="space-y-1.5">
+            {!isReadOnly && (
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[11px] font-medium cn-text-muted">
+                  案件主旨（可組合：立案編號-料號(廠商)）
+                </span>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={handlePrefixCaseCodeToTitle}
+                    title="複製目前立案編號並加上「-」帶入主旨開頭，方便接著貼上料號(廠商)"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium cn-accent-soft border cn-border hover:opacity-90 rounded transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Copy className="w-3 h-3" />
+                    帶入「編號-」
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handlePasteTitle()}
+                    title={
+                      title.endsWith('-')
+                        ? '直接將剪貼簿內容接續貼在「-」後方（組成 立案編號-料號(廠商)）'
+                        : '清空主旨並貼上剪貼簿文字'
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium cn-text-secondary cn-surface-alt border cn-border hover:cn-text rounded transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <ClipboardPaste className="w-3 h-3 cn-accent-text" />
+                    {title.endsWith('-') ? '貼上料號' : '貼上'}
+                  </button>
+                  {title && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={handleClearTitle}
+                      title="清空主旨以便重新輸入或貼上"
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] font-medium cn-text-muted hover:cn-text cn-surface-alt border cn-border rounded transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <X className="w-3 h-3" />
+                      清空
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             <input
               ref={titleInputRef}
               type="text"
@@ -753,9 +969,13 @@ export function CaseEditorPane({
               }}
               onChange={(e) => setTitle(e.target.value)}
               onBlur={() => void commitSave()}
-              placeholder="輸入案件主旨..."
+              placeholder="輸入案件主旨（例如：A2026121507-CMS80F2617[SSOP24]）..."
               className="w-full text-2xl font-bold tracking-tight cn-text placeholder:cn-text-muted placeholder:opacity-50 bg-transparent border-none focus:outline-none disabled:opacity-80"
             />
+
+            {headerClipboardNotice && (
+              <p className="text-[11px] cn-accent-text">{headerClipboardNotice}</p>
+            )}
           </div>
 
           {/* Tag Manager */}
