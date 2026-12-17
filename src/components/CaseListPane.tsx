@@ -7,9 +7,26 @@ import {
   RotateCcw,
   Sparkles,
   Trash2,
+  Pin,
 } from 'lucide-react';
-import type { CaseRecord, CaseTask, Notebook, SortMode, ViewMode } from '../types';
+import { SORT_MODE_LABEL, type CaseRecord, type CaseTask, type Notebook, type SortMode, type ViewMode } from '../types';
 import { formatShortDate } from '../utils/exportCases';
+import { contentToPlainText } from '../utils/richContent';
+import { Highlight } from './Highlight';
+
+/** A short piece of the case text around the first search match. */
+function matchSnippet(c: CaseRecord, query: string): string | null {
+  const q = query.trim().toLowerCase();
+  if (!q) return null;
+  for (const text of [c.customerIssue ?? '', contentToPlainText(c.content)]) {
+    const flat = text.replace(/\s+/g, ' ');
+    const at = flat.toLowerCase().indexOf(q);
+    if (at === -1) continue;
+    const start = Math.max(0, at - 20);
+    return `${start > 0 ? '…' : ''}${flat.slice(start, at + q.length + 60)}`;
+  }
+  return null;
+}
 
 interface CaseListPaneProps {
   cases: CaseRecord[];
@@ -75,17 +92,20 @@ export function CaseListPane({
       <div className="px-4 py-3 border-b cn-border flex items-center justify-between gap-2 cn-surface-alt">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-sm font-semibold cn-text">
-            <span className="truncate">{VIEW_TITLES[viewMode]}</span>
+            <span className="truncate">
+              {searchQuery.trim() && !isTrashView ? '搜尋結果' : VIEW_TITLES[viewMode]}
+            </span>
             <span className="font-mono tabular-nums text-xs font-medium cn-text-muted shrink-0">
               {cases.length}
             </span>
           </div>
           <div className="text-xs cn-text-muted truncate mt-0.5">
-            {isTrashView
+            {searchQuery.trim()
+              ? `所有記事本中包含「${searchQuery.trim()}」的案件，點選即可開啟`
+              : isTrashView
               ? '刪除的案件暫存於此，可隨時還原或永久刪除'
               : selectedNotebookName}
-            {!isTrashView && selectedTag ? ` · #${selectedTag}` : ''}
-            {searchQuery.trim() ? ` · 搜尋「${searchQuery.trim()}」` : ''}
+            {!searchQuery.trim() && !isTrashView && selectedTag ? ` · #${selectedTag}` : ''}
           </div>
         </div>
 
@@ -108,9 +128,11 @@ export function CaseListPane({
             aria-label="排序方式"
             className="text-xs font-medium cn-text-secondary cn-surface border cn-border rounded-md px-2 py-1.5 focus:outline-none shrink-0 cursor-pointer"
           >
-            <option value="updatedDesc">最新更新</option>
-            <option value="priorityFirst">重點優先</option>
-            <option value="createdDesc">立案時間</option>
+            {(Object.keys(SORT_MODE_LABEL) as SortMode[]).map((m) => (
+              <option key={m} value={m}>
+                {SORT_MODE_LABEL[m]}
+              </option>
+            ))}
           </select>
         )}
       </div>
@@ -145,8 +167,11 @@ export function CaseListPane({
               {/* Top line: Case code + semantic priority/status text + date */}
               <div className="flex items-center justify-between gap-2 mb-1.5">
                 <div className="flex items-center gap-2 min-w-0 text-xs">
+                  {c.pinned && !trashed && (
+                    <Pin className="w-3 h-3 cn-accent-text fill-current shrink-0" aria-label="已置頂" />
+                  )}
                   <span className="font-mono tabular-nums font-medium cn-text-muted shrink-0">
-                    {c.caseCode}
+                    <Highlight text={c.caseCode} query={searchQuery} />
                   </span>
                   {trashed ? (
                     <span className="inline-flex items-center gap-1 text-rose-700 dark:text-rose-400 font-medium whitespace-nowrap shrink-0">
@@ -185,12 +210,16 @@ export function CaseListPane({
                     : 'cn-text'
                 }`}
               >
-                {c.title.trim() || '（未填寫主旨）'}
+                {c.title.trim() ? <Highlight text={c.title} query={searchQuery} /> : '（未填寫主旨）'}
               </h3>
 
               {/* Content snippet */}
               <p className="text-xs cn-text-secondary line-clamp-1 mb-2">
-                {(c.customerIssue ?? '').trim() || c.content.trim() || '尚無處理內容紀錄'}
+                {(() => {
+                  const hit = matchSnippet(c, searchQuery);
+                  if (hit) return <Highlight text={hit} query={searchQuery} />;
+                  return (c.customerIssue ?? '').trim() || contentToPlainText(c.content).trim() || '尚無處理內容紀錄';
+                })()}
               </p>
 
               {/* Bottom unboxed metadata + quick hover actions */}
@@ -324,13 +353,22 @@ export function CaseListPane({
             ) : (
               <>
                 <p className="text-sm font-medium cn-text mb-1">
-                  {totalCasesInWorkspace === 0 ? '尚未有任何立案案件' : '此篩選條件下沒有案件'}
+                  {searchQuery.trim()
+                    ? '無符合的案件'
+                    : totalCasesInWorkspace === 0
+                    ? '尚未有任何立案案件'
+                    : selectedNotebookName && selectedNotebookName !== '全部記事本'
+                    ? `「${selectedNotebookName}」無案件`
+                    : '無案件'}
                 </p>
                 <p className="text-xs cn-text-muted mb-5 leading-relaxed">
-                  {totalCasesInWorkspace === 0
+                  {searchQuery.trim()
+                    ? `找不到包含「${searchQuery.trim()}」的案件。`
+                    : totalCasesInWorkspace === 0
                     ? '立即建立第一筆案件紀錄，或載入範例資料體驗完整功能。'
-                    : '您可以調整搜尋關鍵字、切換處理狀態，或直接新增案件。'}
+                    : '可以切換處理狀態，或直接新增案件。'}
                 </p>
+                {!searchQuery.trim() && (
                 <div className="flex flex-col items-center gap-2.5">
                   <button
                     type="button"
@@ -352,6 +390,7 @@ export function CaseListPane({
                     </button>
                   )}
                 </div>
+                )}
               </>
             )}
           </div>

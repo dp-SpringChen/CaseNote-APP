@@ -23,7 +23,9 @@ import {
   buildCaseJson,
   buildCaseMarkdown,
   downloadTextFile,
+  safeFileName,
 } from '../utils/exportCases';
+import { APP_VERSION } from '../version';
 
 const NOTEBOOK_COLORS: { id: NotebookColor; label: string; dot: string }[] = [
   { id: 'cobalt', label: '深海藍', dot: 'bg-blue-600' },
@@ -374,16 +376,22 @@ export function MoveTaskModal({
 /* -------------------------------------------------------------------------- */
 /* Export Modal                                                               */
 /* -------------------------------------------------------------------------- */
+type ExportScope = 'current' | 'notebooks' | 'filtered' | 'all';
+type ExportFormat = 'json' | 'md' | 'csv';
+
 interface ExportModalProps {
   open: boolean;
   onClose: () => void;
   selectedCase: CaseRecord | null;
   filteredCases: CaseRecord[];
+  /** Every case in the workspace, including trashed ones. */
   allCases: CaseRecord[];
   notebooks: Notebook[];
   tasksByCase: Record<string, CaseTask[]>;
   linksByCase: Record<string, CaseLink[]>;
   mediaByCase?: Record<string, CaseMedia[]>;
+  /** Notebook currently selected in the sidebar, pre-ticked in "notebooks" scope. */
+  activeNotebookId?: string | null;
 }
 
 export function ExportModal({
@@ -396,26 +404,40 @@ export function ExportModal({
   tasksByCase,
   linksByCase,
   mediaByCase,
+  activeNotebookId,
 }: ExportModalProps) {
-  const [scope, setScope] = useState<'current' | 'filtered' | 'all'>('filtered');
-  const [format, setFormat] = useState<'md' | 'csv' | 'json'>('md');
+  const [scope, setScope] = useState<ExportScope>('all');
+  const [format, setFormat] = useState<ExportFormat>('json');
+  const [includeTrash, setIncludeTrash] = useState(false);
+  const [pickedNbIds, setPickedNbIds] = useState<Set<string>>(new Set());
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (open) {
-      setScope(selectedCase ? 'current' : 'filtered');
+      setScope(selectedCase ? 'current' : activeNotebookId ? 'notebooks' : 'all');
+      setPickedNbIds(new Set(activeNotebookId ? [activeNotebookId] : []));
       setCopied(false);
     }
-  }, [open, selectedCase]);
+  }, [open, selectedCase, activeNotebookId]);
 
   if (!open) return null;
+
+  const visible = (c: CaseRecord) => includeTrash || c.status !== 'trashed';
+  const countInNotebook = (nbId: string) =>
+    allCases.filter((c) => c.notebookId === nbId && visible(c)).length;
 
   const targetCases =
     scope === 'current' && selectedCase
       ? [selectedCase]
+      : scope === 'notebooks'
+      ? allCases.filter((c) => pickedNbIds.has(c.notebookId) && visible(c))
       : scope === 'filtered'
       ? filteredCases
-      : allCases;
+      : allCases.filter(visible);
+
+  const pickedNotebooks = notebooks.filter((n) => pickedNbIds.has(n.id));
+  const canExport =
+    scope === 'notebooks' ? pickedNotebooks.length > 0 : targetCases.length > 0;
 
   const generateOutput = () => {
     if (format === 'md') {
@@ -424,33 +446,83 @@ export function ExportModal({
     if (format === 'csv') {
       return buildCaseCsv(targetCases, notebooks, tasksByCase);
     }
-    return buildCaseJson(targetCases, notebooks, tasksByCase, linksByCase, mediaByCase);
+    return buildCaseJson(targetCases, notebooks, tasksByCase, linksByCase, mediaByCase, {
+      scope,
+      appVersion: APP_VERSION,
+      includeNotebookIds:
+        scope === 'notebooks'
+          ? pickedNotebooks.map((n) => n.id)
+          : scope === 'all'
+          ? notebooks.map((n) => n.id)
+          : [],
+    });
+  };
+
+  const fileBaseName = () => {
+    const date = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    if (scope === 'current' && selectedCase) {
+      return safeFileName(`${selectedCase.caseCode}_${selectedCase.title}`.slice(0, 60)) + `_${date}`;
+    }
+    if (scope === 'notebooks') {
+      return pickedNotebooks.length === 1
+        ? `記事本_${safeFileName(pickedNotebooks[0].name)}_${date}`
+        : `記事本${pickedNotebooks.length}個_${date}`;
+    }
+    if (scope === 'filtered') return `CaseNote_篩選結果_${date}`;
+    return `CaseNote_全部_${date}`;
   };
 
   const handleDownload = () => {
     const content = generateOutput();
-    const dateStamp = new Date().toISOString().slice(0, 10);
-    const prefix =
-      scope === 'current' && selectedCase ? selectedCase.caseCode : `casenote-${dateStamp}`;
     const mime =
       format === 'md'
         ? 'text/markdown;charset=utf-8'
         : format === 'csv'
         ? 'text/csv;charset=utf-8'
         : 'application/json;charset=utf-8';
-    downloadTextFile(`${prefix}.${format}`, content, mime);
+    downloadTextFile(`${fileBaseName()}.${format}`, content, mime);
   };
 
   const handleCopy = async () => {
-    const content = generateOutput();
-    await navigator.clipboard.writeText(content);
+    await navigator.clipboard.writeText(generateOutput());
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const togglePicked = (id: string) => {
+    setPickedNbIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const scopeRow = (id: ExportScope, label: string, count: number | null, disabled = false) => (
+    <label
+      className={`flex items-center justify-between px-3 py-2 border cn-border cn-surface-alt rounded-lg ${
+        disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:opacity-90'
+      }`}
+    >
+      <span className="flex items-center gap-2 text-sm cn-text">
+        <input
+          type="radio"
+          name="exportScope"
+          disabled={disabled}
+          checked={scope === id}
+          onChange={() => setScope(id)}
+        />
+        {label}
+      </span>
+      {count !== null && (
+        <span className="font-mono tabular-nums text-xs cn-text-muted">{count}</span>
+      )}
+    </label>
+  );
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50">
-      <div className="w-full max-w-md cn-surface border cn-border rounded-xl shadow-lg overflow-hidden">
+      <div className="w-full max-w-lg cn-surface border cn-border rounded-xl shadow-lg overflow-hidden">
         <div className="flex items-center justify-between px-5 py-4 border-b cn-border">
           <h2 className="text-base font-semibold cn-text flex items-center gap-2">
             <FileText className="w-4 h-4 cn-accent-text" />
@@ -465,66 +537,87 @@ export function ExportModal({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 max-h-[78vh] overflow-y-auto">
           <div>
-            <label className="block text-xs font-semibold cn-text-secondary mb-2">
-              匯出範圍
-            </label>
+            <label className="block text-xs font-semibold cn-text-secondary mb-2">匯出範圍</label>
             <div className="space-y-2">
-              {selectedCase && (
-                <label className="flex items-center justify-between px-3 py-2 border cn-border cn-surface-alt rounded-lg cursor-pointer hover:opacity-90">
-                  <span className="flex items-center gap-2 text-sm cn-text">
-                    <input
-                      type="radio"
-                      name="exportScope"
-                      checked={scope === 'current'}
-                      onChange={() => setScope('current')}
-                    />
-                    目前開啟的案件（{selectedCase.caseCode}）
-                  </span>
-                  <span className="font-mono tabular-nums text-xs cn-text-muted">1</span>
-                </label>
+              {scopeRow(
+                'current',
+                selectedCase ? `單一案件：${selectedCase.caseCode}` : '單一案件（請先開啟一筆案件）',
+                selectedCase ? 1 : null,
+                !selectedCase
               )}
-              <label className="flex items-center justify-between px-3 py-2 border cn-border cn-surface-alt rounded-lg cursor-pointer hover:opacity-90">
-                <span className="flex items-center gap-2 text-sm cn-text">
-                  <input
-                    type="radio"
-                    name="exportScope"
-                    checked={scope === 'filtered'}
-                    onChange={() => setScope('filtered')}
-                  />
-                  目前篩選列表中的案件
-                </span>
-                <span className="font-mono tabular-nums text-xs cn-text-muted">
-                  {filteredCases.length}
-                </span>
-              </label>
-              <label className="flex items-center justify-between px-3 py-2 border cn-border cn-surface-alt rounded-lg cursor-pointer hover:opacity-90">
-                <span className="flex items-center gap-2 text-sm cn-text">
-                  <input
-                    type="radio"
-                    name="exportScope"
-                    checked={scope === 'all'}
-                    onChange={() => setScope('all')}
-                  />
-                  工作區全部案件
-                </span>
-                <span className="font-mono tabular-nums text-xs cn-text-muted">
-                  {allCases.length}
-                </span>
-              </label>
+              {scopeRow('notebooks', '指定記事本（可複選）', null)}
+              {scope === 'notebooks' && (
+                <div className="ml-6 p-2.5 border cn-border rounded-lg cn-surface space-y-1.5">
+                  <div className="flex items-center gap-3 text-[11px] pb-1 border-b cn-border">
+                    <button
+                      type="button"
+                      className="cn-accent-text hover:underline cursor-pointer"
+                      onClick={() => setPickedNbIds(new Set(notebooks.map((n) => n.id)))}
+                    >
+                      全選
+                    </button>
+                    <button
+                      type="button"
+                      className="cn-text-muted hover:underline cursor-pointer"
+                      onClick={() => setPickedNbIds(new Set())}
+                    >
+                      全不選
+                    </button>
+                    <span className="ml-auto cn-text-muted">已選 {pickedNotebooks.length} 個</span>
+                  </div>
+                  <div className="max-h-40 overflow-y-auto space-y-1">
+                    {notebooks.length === 0 && (
+                      <p className="text-xs cn-text-muted">尚未建立記事本</p>
+                    )}
+                    {notebooks.map((nb) => (
+                      <label
+                        key={nb.id}
+                        className="flex items-center justify-between gap-2 text-xs cn-text cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={pickedNbIds.has(nb.id)}
+                            onChange={() => togglePicked(nb.id)}
+                          />
+                          <span className="truncate">{nb.name}</span>
+                        </span>
+                        <span className="font-mono tabular-nums cn-text-muted">
+                          {countInNotebook(nb.id)}
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {scopeRow('filtered', '目前列表中顯示的案件', filteredCases.length)}
+              {scopeRow(
+                'all',
+                '全部（所有記事本與案件）',
+                allCases.filter(visible).length
+              )}
             </div>
+            {(scope === 'notebooks' || scope === 'all') && (
+              <label className="flex items-center gap-2 mt-2 text-xs cn-text-secondary cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeTrash}
+                  onChange={(e) => setIncludeTrash(e.target.checked)}
+                />
+                一併匯出回收桶中的案件
+              </label>
+            )}
           </div>
 
           <div>
-            <label className="block text-xs font-semibold cn-text-secondary mb-2">
-              檔案格式
-            </label>
+            <label className="block text-xs font-semibold cn-text-secondary mb-2">檔案格式</label>
             <div className="grid grid-cols-3 gap-2">
               {[
-                { id: 'md' as const, label: 'Markdown', ext: '.md' },
-                { id: 'csv' as const, label: 'Excel 表格', ext: '.csv' },
-                { id: 'json' as const, label: 'JSON 備份', ext: '.json' },
+                { id: 'json' as const, label: '完整資料', ext: '.json・可匯回' },
+                { id: 'md' as const, label: 'Markdown', ext: '.md・閱讀用' },
+                { id: 'csv' as const, label: 'Excel 表格', ext: '.csv・閱讀用' },
               ].map((item) => (
                 <button
                   key={item.id}
@@ -541,13 +634,18 @@ export function ExportModal({
                 </button>
               ))}
             </div>
+            <p className="text-[11px] cn-text-muted mt-2 leading-relaxed">
+              {format === 'json'
+                ? '包含記事本、任務、連結、附圖與所有時間紀錄，可在另一台電腦用「匯入」完整還原。'
+                : '方便閱讀或貼到其他文件；不含附圖，匯回時任務／連結以外的細節可能遺失。'}
+            </p>
           </div>
 
           <div className="flex items-center justify-between gap-2 pt-2">
             <button
               type="button"
               onClick={handleCopy}
-              disabled={targetCases.length === 0}
+              disabled={!canExport}
               className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border hover:opacity-90 disabled:opacity-50 rounded-lg cursor-pointer"
             >
               {copied ? (
@@ -566,11 +664,11 @@ export function ExportModal({
             <button
               type="button"
               onClick={handleDownload}
-              disabled={targetCases.length === 0}
+              disabled={!canExport}
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white cn-accent-bg disabled:opacity-50 rounded-lg cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              下載檔案（{targetCases.length} 筆）
+              匯出檔案（{targetCases.length} 筆案件）
             </button>
           </div>
         </div>

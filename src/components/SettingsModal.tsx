@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
-  Clock,
   Download,
   FolderCheck,
   FolderOpen,
@@ -45,6 +44,8 @@ import {
 } from '../utils/localFsSync';
 import { downloadBlobFile, downloadTextFile } from '../utils/exportCases';
 import { APP_RELEASE_DATE, APP_VERSION } from '../version';
+import { getDesktopApi } from '../desktop/desktopApi';
+import { DesktopDataPanel } from './DesktopDataPanel';
 
 interface SettingsModalProps {
   open: boolean;
@@ -90,17 +91,6 @@ const FONT_OPTIONS: { id: FontFamilyOption; label: string; preview: string }[] =
   { id: 'system', label: '系統預設字體', preview: '原生作業系統字型' },
 ];
 
-const SAVE_INTERVAL_PRESETS = [
-  { sec: 1, label: '1 秒 (即時)' },
-  { sec: 2, label: '2 秒' },
-  { sec: 5, label: '5 秒' },
-  { sec: 10, label: '10 秒' },
-  { sec: 30, label: '30 秒' },
-  { sec: 60, label: '1 分鐘' },
-  { sec: 180, label: '3 分鐘' },
-  { sec: 300, label: '5 分鐘' },
-];
-
 const BACKUP_INTERVAL_PRESETS = [
   { min: 0, label: '僅手動' },
   { min: 1, label: '每 1 分鐘' },
@@ -132,16 +122,14 @@ export function SettingsModal({
   onRestoreBackupJson,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<'appearance' | 'storage'>('appearance');
+  const desktopApi = getDesktopApi();
+  const isDesktop = desktopApi !== null;
   const [fsMessage, setFsMessage] = useState<{ type: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [snapshots, setSnapshots] = useState<LocalBackupEntry[]>([]);
   const [busy, setBusy] = useState(false);
 
   const [dataPerm, setDataPerm] = useState<'granted' | 'prompt' | 'denied' | 'none'>('none');
   const [backupPerm, setBackupPerm] = useState<'granted' | 'prompt' | 'denied' | 'none'>('none');
-
-  // Custom interval input
-  const [customVal, setCustomVal] = useState<string>('2');
-  const [customUnit, setCustomUnit] = useState<'sec' | 'min'>('sec');
 
   const refreshSnapshots = async () => {
     const list = await listLocalBackupSnapshots();
@@ -162,14 +150,6 @@ export function SettingsModal({
       setFsMessage(null);
       void refreshSnapshots();
       void refreshPermissions();
-      const sec = preferences.autoSaveIntervalSec || 2;
-      if (sec >= 60 && sec % 60 === 0) {
-        setCustomVal(String(sec / 60));
-        setCustomUnit('min');
-      } else {
-        setCustomVal(String(sec));
-        setCustomUnit('sec');
-      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, dataDirHandle, backupDirHandle]);
@@ -187,17 +167,6 @@ export function SettingsModal({
     return { now, stamp: `${y}${m}${d}-${h}${min}${s}` };
   };
 
-  const handleApplyCustomInterval = () => {
-    const n = Math.max(1, Math.round(Number(customVal) || 1));
-    const sec = customUnit === 'min' ? Math.min(3600, n * 60) : Math.min(3600, n);
-    onUpdatePreferences({ ...preferences, autoSaveIntervalSec: sec });
-    setFsMessage({
-      type: 'ok',
-      text: `已設定編輯時每 ${
-        sec >= 60 && sec % 60 === 0 ? `${sec / 60} 分鐘` : `${sec} 秒`
-      } 自動儲存一次（並全程開啟即時防當機草稿保護）。`,
-    });
-  };
 
   const handleWriteDataNow = async (overrideHandle?: FileSystemDirectoryHandle | null) => {
     setBusy(true);
@@ -421,7 +390,7 @@ export function SettingsModal({
                 }`}
               >
                 <HardDrive className="w-3.5 h-3.5" />
-                自動存檔、資料與備份路徑
+                {isDesktop ? '自動存檔、資料與備份' : '自動存檔、資料與備份路徑'}
               </button>
             </div>
           </div>
@@ -631,86 +600,22 @@ export function SettingsModal({
                     <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
                     <div>
                       <h3 className="text-sm font-semibold cn-text">
-                        即時編輯防護與自動儲存週期
+                        即時存檔與斷電保護
                       </h3>
                       <p className="text-xs cn-text-muted mt-0.5">
-                        輸入時同步留存防當機草稿，並在切換案件、關閉分頁或到達設定秒數/分鐘時自動寫入保存。
+                        所有編輯都會即時寫入，不必按儲存。
                       </p>
                     </div>
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-semibold cn-text-secondary mb-2">
-                    <Clock className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
-                    停止輸入後自動寫入間隔（目前：
-                    <span className="cn-accent-text">
-                      每{' '}
-                      {preferences.autoSaveIntervalSec >= 60 &&
-                      preferences.autoSaveIntervalSec % 60 === 0
-                        ? `${preferences.autoSaveIntervalSec / 60} 分鐘`
-                        : `${preferences.autoSaveIntervalSec} 秒`}
-                    </span>
-                    ）
-                  </label>
-                  <div className="flex flex-wrap gap-1.5 mb-2.5">
-                    {SAVE_INTERVAL_PRESETS.map((preset) => {
-                      const active = preferences.autoSaveIntervalSec === preset.sec;
-                      return (
-                        <button
-                          key={preset.sec}
-                          type="button"
-                          onClick={() => {
-                            onUpdatePreferences({ ...preferences, autoSaveIntervalSec: preset.sec });
-                            if (preset.sec >= 60 && preset.sec % 60 === 0) {
-                              setCustomVal(String(preset.sec / 60));
-                              setCustomUnit('min');
-                            } else {
-                              setCustomVal(String(preset.sec));
-                              setCustomUnit('sec');
-                            }
-                          }}
-                          className={`px-2.5 py-1 text-xs rounded-md border transition-colors cursor-pointer ${
-                            active
-                              ? 'cn-accent-soft border-current font-semibold'
-                              : 'cn-surface cn-border cn-text-secondary hover:opacity-90'
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                <ul className="text-xs cn-text-secondary space-y-1 list-disc pl-4 leading-relaxed">
+                  <li>停止輸入約 0.3 秒後，內容就會寫入硬碟，不需要手動存檔。</li>
+                  <li>每個按鍵同時留一份防當機草稿；萬一斷電或當機，下次開啟會自動救回。</li>
+                  <li>切換案件、關閉視窗或結束程式時，會先把尚未寫入的內容存好才關閉。</li>
+                </ul>
 
-                  {/* Custom sec/min input */}
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs cn-text-muted">自訂頻率：每</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={60}
-                      value={customVal}
-                      onChange={(e) => setCustomVal(e.target.value)}
-                      className="w-16 px-2 py-1 text-xs font-mono cn-surface border cn-border rounded-md cn-text focus:outline-none"
-                    />
-                    <select
-                      value={customUnit}
-                      onChange={(e) => setCustomUnit(e.target.value as 'sec' | 'min')}
-                      className="px-2 py-1 text-xs cn-surface border cn-border rounded-md cn-text focus:outline-none cursor-pointer"
-                    >
-                      <option value="sec">秒</option>
-                      <option value="min">分鐘</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={handleApplyCustomInterval}
-                      className="px-3 py-1 text-xs font-medium cn-surface border cn-border cn-text rounded-md hover:opacity-90 cursor-pointer"
-                    >
-                      套用
-                    </button>
-                  </div>
-                </div>
-
+                {!isDesktop && (<>
                 {/* Auto Backup Interval */}
                 <div className="pt-2 border-t cn-border">
                   <label className="block text-xs font-semibold cn-text-secondary mb-2">
@@ -741,8 +646,12 @@ export function SettingsModal({
                     })}
                   </div>
                 </div>
+                </>)}
               </div>
 
+              {desktopApi ? (
+                <DesktopDataPanel api={desktopApi} />
+              ) : (<>
               {/* Bridge Connection Banner */}
               <div
                 className={`p-3.5 rounded-xl border text-xs flex items-start justify-between gap-3 flex-wrap ${
@@ -1083,6 +992,7 @@ export function SettingsModal({
                   </p>
                 )}
               </div>
+              </>)}
             </>
           )}
         </div>

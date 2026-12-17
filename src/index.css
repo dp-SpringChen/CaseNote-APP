@@ -158,6 +158,80 @@
   line-height: var(--cn-editor-leading);
 }
 
+/* Rich-text case content (inline images + clickable links) */
+.cn-rich-content {
+  min-height: 240px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.cn-rich-content p { margin: 0; min-height: 1em; }
+.cn-related-panel .cn-rich-content { min-height: 3em; }
+.cn-rich-content h2 { font-size: 1.2em; font-weight: 700; margin: 0.6em 0 0.2em; }
+.cn-rich-content h3 { font-size: 1.05em; font-weight: 700; margin: 0.5em 0 0.2em; }
+.cn-rich-content ul { list-style: disc; padding-left: 1.5em; margin: 0.2em 0; }
+.cn-rich-content ol { list-style: decimal; padding-left: 1.5em; margin: 0.2em 0; }
+.cn-rich-content blockquote {
+  border-left: 3px solid var(--cn-border);
+  padding-left: 0.8em;
+  color: var(--cn-text-secondary);
+}
+.cn-rich-content code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, 'Cascadia Mono', monospace;
+  font-size: 0.9em;
+  background: var(--cn-surface-hover);
+  border: 1px solid var(--cn-border);
+  border-radius: 4px;
+  padding: 0 0.3em;
+}
+/* Code block: monospace, keeps spaces, tabs and line breaks; long lines scroll. */
+.cn-rich-content pre {
+  font-family: ui-monospace, SFMono-Regular, Consolas, 'Cascadia Mono', monospace;
+  font-size: 0.88em;
+  line-height: 1.6;
+  background: var(--cn-surface-alt);
+  border: 1px solid var(--cn-border);
+  border-left: 3px solid var(--cn-accent);
+  border-radius: 6px;
+  padding: 0.6em 0.9em;
+  margin: 0.4em 0;
+  white-space: pre;
+  overflow-x: auto;
+  tab-size: 4;
+}
+.cn-rich-content pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+  white-space: inherit;
+}
+.cn-rich-content a {
+  color: var(--cn-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.cn-rich-content img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0.4em 0;
+  border: 1px solid var(--cn-border);
+  border-radius: 8px;
+}
+.cn-rich-content img.ProseMirror-selectednode {
+  outline: 3px solid var(--cn-accent);
+  outline-offset: 2px;
+}
+.cn-rich-content p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  color: var(--cn-text-muted);
+  opacity: 0.6;
+  float: left;
+  height: 0;
+  pointer-events: none;
+}
+
 /* Subtle refined scrollbars for multi-pane workspace */
 ::-webkit-scrollbar {
   width: 6px;
@@ -180,3 +254,80 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
 }
+
+/* Search matches (case content, tree) */
+.cn-search-hit {
+  background: #fde047;
+  color: #1f2937;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px #facc15;
+}
+.dark .cn-search-hit {
+  background: #ca8a04;
+  color: #fff;
+  box-shadow: 0 0 0 1px #eab308;
+}
+
+/* Code block with a copy button */
+.cn-rich-content .cn-code-wrap { position: relative; }
+.cn-rich-content .cn-code-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--cn-border);
+  background: var(--cn-surface);
+  color: var(--cn-text-secondary);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s;
+  user-select: none;
+}
+.cn-rich-content .cn-code-wrap:hover .cn-code-copy,
+.cn-rich-content .cn-code-copy:focus-visible { opacity: 1; }
+.cn-rich-content .cn-code-copy:hover { color: var(--cn-accent); border-color: var(--cn-accent); }
+
+/* Tables */
+.cn-rich-content .tableWrapper { overflow-x: auto; margin: 0.5em 0; }
+.cn-rich-content table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  width: 100%;
+  margin: 0;
+}
+.cn-rich-content td,
+.cn-rich-content th {
+  border: 1px solid var(--cn-border);
+  padding: 4px 8px;
+  vertical-align: top;
+  position: relative;
+  min-width: 60px;
+  white-space: pre-wrap;
+}
+.cn-rich-content th {
+  background: var(--cn-surface-alt);
+  font-weight: 700;
+  text-align: left;
+}
+.cn-rich-content td p,
+.cn-rich-content th p { min-height: 1.2em; }
+.cn-rich-content .selectedCell::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, var(--cn-accent) 15%, transparent);
+  pointer-events: none;
+}
+.cn-rich-content .column-resize-handle {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: -2px;
+  width: 4px;
+  background: var(--cn-accent);
+  pointer-events: none;
+}
+.cn-rich-content.resize-cursor { cursor: col-resize; }

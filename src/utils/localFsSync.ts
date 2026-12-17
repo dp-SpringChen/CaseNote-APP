@@ -1,5 +1,5 @@
 import type { CaseLink, CaseMedia, CasePriority, CaseRecord, CaseTask, Notebook } from '../types';
-import { buildCaseCsv, buildCaseMarkdown, formatTimestamp } from './exportCases';
+import { buildCaseCsv, buildCaseJson, buildCaseMarkdown } from './exportCases';
 import { createZipBlob } from './zipBuilder';
 
 export type LocalFolderKind = 'data' | 'backup';
@@ -330,6 +330,8 @@ export interface LiveCaseDraft {
   tags: string[];
   priority: CasePriority;
   updatedAt: number;
+  /** updatedAt of the stored case this draft was edited from. */
+  baseUpdatedAt?: number;
 }
 
 export function saveLiveDraft(draft: LiveCaseDraft): void {
@@ -357,6 +359,7 @@ export function loadLiveDraft(): LiveCaseDraft | null {
       tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : [],
       priority: parsed.priority === 'high' ? 'high' : 'normal',
       updatedAt: parsed.updatedAt,
+      baseUpdatedAt: typeof parsed.baseUpdatedAt === 'number' ? parsed.baseUpdatedAt : undefined,
     };
   } catch {
     return null;
@@ -382,43 +385,10 @@ export function buildFullWorkspaceBackupJson(
   linksByCase: Record<string, CaseLink[]>,
   mediaByCase?: Record<string, CaseMedia[]>
 ): string {
-  const nbMap = new Map(notebooks.map((n) => [n.id, n.name]));
-  const payload = {
-    schemaVersion: 2,
-    exportedAt: new Date().toISOString(),
-    notebooks: notebooks.map((n) => ({
-      name: n.name,
-      description: n.description,
-      color: n.color,
-      sortOrder: n.sortOrder,
-    })),
-    cases: cases.map((c) => ({
-      caseCode: c.caseCode,
-      title: c.title,
-      customerIssue: c.customerIssue ?? '',
-      notebook: nbMap.get(c.notebookId) ?? '預設記事本',
-      status: c.status,
-      priority: c.priority,
-      tags: c.tags,
-      content: c.content,
-      createdAt: formatTimestamp(c.createdAt),
-      updatedAt: formatTimestamp(c.updatedAt),
-      archivedAt: c.archivedAt ? formatTimestamp(c.archivedAt) : null,
-      tasks: (tasksByCase[c.id] ?? []).map((t) => ({
-        title: t.title,
-        completed: t.completed,
-      })),
-      links: (linksByCase[c.id] ?? []).map((l) => ({
-        label: l.label,
-        url: l.url,
-      })),
-      media: (mediaByCase?.[c.id] ?? []).map((m) => ({
-        caption: m.caption,
-        src: m.src,
-      })),
-    })),
-  };
-  return JSON.stringify(payload, null, 2);
+  return buildCaseJson(cases, notebooks, tasksByCase, linksByCase, mediaByCase, {
+    scope: 'workspace',
+    includeNotebookIds: notebooks.map((n) => n.id),
+  });
 }
 
 export function buildPortableDataZipBlob(
@@ -447,7 +417,7 @@ export function buildPortableDataZipBlob(
   const csvText = buildCaseCsv(cases, notebooks, tasksByCase);
 
   const readme = [
-    '案卷筆記 CaseNote — 桌機攜帶版資料與備份封存包',
+    '立案進度紀錄筆記 — 資料與備份封存包',
     `打包時間：${now.toLocaleString('zh-TW', { hour12: false })}`,
     `記事本數量：${notebooks.length}`,
     `案件數量：${cases.length}`,
@@ -460,7 +430,7 @@ export function buildPortableDataZipBlob(
     ...(hints?.dataPathHint ? [`\n設定之資料路徑備忘：${hints.dataPathHint}`] : []),
     ...(hints?.backupPathHint ? [`設定之備份路徑備忘：${hints.backupPathHint}`] : []),
     '',
-    '還原方式：在案卷筆記頂部點擊「匯入」，選擇 data/casenote-data.json 即可完整還原。',
+    '還原方式：在立案進度紀錄筆記頂部點擊「匯入」，選擇 data/casenote-data.json 即可完整還原。',
   ].join('\r\n');
 
   return createZipBlob([

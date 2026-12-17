@@ -1,3 +1,4 @@
+import { contentToMarkdown, contentToPlainText } from './richContent';
 import type {
   CaseLink,
   CaseMedia,
@@ -80,7 +81,7 @@ export function buildCaseMarkdown(
 ${(c.customerIssue ?? '').trim() || '（無）'}
 
 ### 處理紀錄與內容
-${c.content.trim() || '（無內容紀錄）'}
+${contentToMarkdown(c.content).trim() || '（無內容紀錄）'}
 ${taskSection}${linkSection}
 ---
 `;
@@ -124,7 +125,7 @@ export function buildCaseCsv(
       escape(c.priority === 'high' ? '重點處理' : '一般處理'),
       escape(c.tags.join(', ')),
       escape(tasks.length > 0 ? `${done}/${tasks.length}` : '0/0'),
-      escape(c.content),
+      escape(contentToPlainText(c.content)),
       escape(formatTimestamp(c.createdAt)),
       escape(formatTimestamp(c.updatedAt)),
     ].join(',');
@@ -134,44 +135,93 @@ export function buildCaseCsv(
   return '\uFEFF' + [headers.map(escape).join(','), ...rows].join('\r\n');
 }
 
+export const EXPORT_FORMAT_ID = 'casenote-export';
+export const EXPORT_SCHEMA_VERSION = 3;
+
+function tsOrNull(ts: LocalTimestamp | undefined): number | null {
+  const ms = getTimestampMillis(ts);
+  return ms > 0 ? ms : null;
+}
+
+/**
+ * Full-fidelity export (schema v3): keeps ids, timestamps, task order and
+ * images so that importing it restores the cases exactly. Still readable by
+ * older importers (same field names as v2, extra fields are ignored).
+ */
 export function buildCaseJson(
   cases: CaseRecord[],
   notebooks: Notebook[],
   tasksByCase: Record<string, CaseTask[]>,
   linksByCase: Record<string, CaseLink[]>,
-  mediaByCase?: Record<string, CaseMedia[]>
+  mediaByCase?: Record<string, CaseMedia[]>,
+  extra?: { scope?: string; includeNotebookIds?: string[]; appVersion?: string }
 ): string {
-  const nbMap = new Map(notebooks.map((n) => [n.id, n.name]));
+  const nbMap = new Map(notebooks.map((n) => [n.id, n]));
+  const nbIds = new Set<string>(extra?.includeNotebookIds ?? []);
+  for (const c of cases) nbIds.add(c.notebookId);
+  const exportedNotebooks = notebooks.filter((n) => nbIds.has(n.id));
+
   const payload = {
+    format: EXPORT_FORMAT_ID,
+    schemaVersion: EXPORT_SCHEMA_VERSION,
+    appVersion: extra?.appVersion,
     exportedAt: new Date().toISOString(),
+    scope: extra?.scope,
     totalCases: cases.length,
+    notebooks: exportedNotebooks.map((n) => ({
+      id: n.id,
+      name: n.name,
+      description: n.description,
+      color: n.color,
+      sortOrder: n.sortOrder,
+      createdAt: tsOrNull(n.createdAt),
+      updatedAt: tsOrNull(n.updatedAt),
+    })),
     cases: cases.map((c) => ({
+      id: c.id,
       caseCode: c.caseCode,
       title: c.title,
       customerIssue: c.customerIssue ?? '',
-      notebook: nbMap.get(c.notebookId) ?? '',
+      notebook: nbMap.get(c.notebookId)?.name ?? '',
+      notebookId: c.notebookId,
       status: c.status,
+      previousStatus: c.previousStatus,
+      relatedCaseIds: c.relatedCaseIds ?? [],
+      pinned: c.pinned === true,
       priority: c.priority,
       tags: c.tags,
       content: c.content,
-      createdAt: formatTimestamp(c.createdAt),
-      updatedAt: formatTimestamp(c.updatedAt),
-      archivedAt: c.archivedAt ? formatTimestamp(c.archivedAt) : null,
-      tasks: (tasksByCase[c.id] ?? []).map((t) => ({
-        title: t.title,
-        completed: t.completed,
-      })),
+      createdAt: tsOrNull(c.createdAt),
+      updatedAt: tsOrNull(c.updatedAt),
+      archivedAt: tsOrNull(c.archivedAt),
+      deletedAt: tsOrNull(c.deletedAt),
+      tasks: [...(tasksByCase[c.id] ?? [])]
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((t) => ({
+          title: t.title,
+          completed: t.completed,
+          sortOrder: t.sortOrder,
+          createdAt: tsOrNull(t.createdAt),
+          updatedAt: tsOrNull(t.updatedAt),
+        })),
       links: (linksByCase[c.id] ?? []).map((l) => ({
         label: l.label,
         url: l.url,
+        createdAt: tsOrNull(l.createdAt),
       })),
       media: (mediaByCase?.[c.id] ?? []).map((m) => ({
         caption: m.caption,
         src: m.src,
+        createdAt: tsOrNull(m.createdAt),
       })),
     })),
   };
   return JSON.stringify(payload, null, 2);
+}
+
+/** Makes a string safe to use as a Windows file name. */
+export function safeFileName(name: string): string {
+  return name.replace(/[\\/:*?"<>|\r\n\t]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || 'casenote';
 }
 
 export function downloadBlobFile(filename: string, blob: Blob) {

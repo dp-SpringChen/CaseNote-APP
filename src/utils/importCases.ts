@@ -10,24 +10,40 @@ export interface ImportedNotebookSpec {
   description: string;
   color: NotebookColor;
   sortOrder: number;
+  createdAt?: number;
 }
 
 export interface ImportedTaskSpec {
   title: string;
   completed: boolean;
+  sortOrder?: number;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 export interface ImportedLinkSpec {
   label: string;
   url: string;
+  createdAt?: number;
 }
 
 export interface ImportedMediaSpec {
   caption: string;
   src: string;
+  createdAt?: number;
 }
 
 export interface ImportedCaseSpec {
+  /** Original case id (full-fidelity exports only). */
+  sourceId?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  archivedAt?: number | null;
+  deletedAt?: number | null;
+  previousStatus?: 'pending' | 'archived';
+  /** Original ids of related cases (full-fidelity exports only). */
+  relatedSourceIds?: string[];
+  pinned?: boolean;
   caseCode: string;
   title: string;
   customerIssue: string;
@@ -87,6 +103,36 @@ function sanitizeTags(raw: unknown): string[] {
   return unique;
 }
 
+/**
+ * Accepts epoch milliseconds, ISO strings and the "YYYY/MM/DD HH:mm" format
+ * written by older CaseNote exports. Returns undefined when unknown.
+ */
+export function parseTimestamp(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  const m = /^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
+  if (m) {
+    const d = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4] ?? 0),
+      Number(m[5] ?? 0),
+      Number(m[6] ?? 0)
+    );
+    return Number.isNaN(d.getTime()) ? undefined : d.getTime();
+  }
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? undefined : t;
+}
+
+function sanitizeId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim();
+  return /^[A-Za-z0-9_-]{1,80}$/.test(s) ? s : undefined;
+}
+
 function sanitizeUrl(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -135,6 +181,7 @@ function parseJsonImport(text: string): ParsedImportBundle {
       description: clamp(n.description, SCHEMA_LIMITS.NOTEBOOK_DESC_MAX),
       color: normalizeColor(n.color),
       sortOrder: typeof n.sortOrder === 'number' ? n.sortOrder : idx + 1,
+      createdAt: parseTimestamp(n.createdAt),
     }))
     .filter((n) => n.name.length > 0);
 
@@ -143,12 +190,25 @@ function parseJsonImport(text: string): ParsedImportBundle {
     const rawLinks = Array.isArray(c.links) ? (c.links as Array<Record<string, unknown>>) : [];
     const rawMedia = Array.isArray(c.media) ? (c.media as Array<Record<string, unknown>>) : [];
 
+    const status = normalizeStatus(c.status);
     return {
+      sourceId: sanitizeId(c.id),
+      createdAt: parseTimestamp(c.createdAt),
+      updatedAt: parseTimestamp(c.updatedAt),
+      archivedAt: parseTimestamp(c.archivedAt) ?? null,
+      deletedAt: parseTimestamp(c.deletedAt) ?? null,
+      previousStatus: c.previousStatus === 'archived' ? 'archived' : 'pending',
+      pinned: c.pinned === true,
+      relatedSourceIds: Array.isArray(c.relatedCaseIds)
+        ? (c.relatedCaseIds as unknown[])
+            .map((r) => sanitizeId(r))
+            .filter((r): r is string => Boolean(r))
+        : [],
       caseCode: clamp(c.caseCode, SCHEMA_LIMITS.CASE_CODE_MAX) || `IMP-${idx + 1}`,
       title: clamp(c.title, SCHEMA_LIMITS.CASE_TITLE_MAX),
       customerIssue: clamp(c.customerIssue, SCHEMA_LIMITS.CUSTOMER_ISSUE_MAX),
       notebookName: clamp(c.notebook, SCHEMA_LIMITS.NOTEBOOK_NAME_MAX),
-      status: normalizeStatus(c.status),
+      status,
       priority: normalizePriority(c.priority),
       tags: sanitizeTags(c.tags),
       content: typeof c.content === 'string' ? c.content.slice(0, SCHEMA_LIMITS.CASE_CONTENT_MAX) : '',
@@ -156,20 +216,24 @@ function parseJsonImport(text: string): ParsedImportBundle {
         .map((t) => ({
           title: clamp(t.title, SCHEMA_LIMITS.TASK_TITLE_MAX),
           completed: Boolean(t.completed),
+          sortOrder: typeof t.sortOrder === 'number' ? t.sortOrder : undefined,
+          createdAt: parseTimestamp(t.createdAt),
+          updatedAt: parseTimestamp(t.updatedAt),
         }))
         .filter((t) => t.title.length > 0),
       links: rawLinks
-        .map((l) => {
+        .map((l): ImportedLinkSpec | null => {
           const url = sanitizeUrl(l.url);
           if (!url) return null;
           return {
             label: clamp(l.label, SCHEMA_LIMITS.LINK_LABEL_MAX) || url.slice(0, 60),
             url,
+            createdAt: parseTimestamp(l.createdAt),
           };
         })
         .filter((l): l is ImportedLinkSpec => l !== null),
       media: rawMedia
-        .map((m) => {
+        .map((m): ImportedMediaSpec | null => {
           const src = typeof m.src === 'string' ? m.src.trim() : '';
           const validSrc =
             src.startsWith('data:image/') || /^https?:\/\/.+$/i.test(src);
@@ -177,6 +241,7 @@ function parseJsonImport(text: string): ParsedImportBundle {
           return {
             caption: clamp(m.caption, SCHEMA_LIMITS.MEDIA_CAPTION_MAX),
             src,
+            createdAt: parseTimestamp(m.createdAt),
           };
         })
         .filter((m): m is ImportedMediaSpec => m !== null),

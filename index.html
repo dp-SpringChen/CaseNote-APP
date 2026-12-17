@@ -3,9 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>案卷筆記 CaseNote</title>
+    <title>立案進度紀錄筆記</title>
     <meta name="description" content="簡潔明朗的立案案件筆記與任務管理系統，支援多記事本分類、重點處理標記、狀態歸檔、圖片貼上、連結與匯出功能。" />
-    <meta property="og:title" content="案卷筆記 CaseNote" />
+    <meta property="og:title" content="立案進度紀錄筆記" />
     <meta property="og:description" content="簡潔明朗的立案案件筆記與任務管理系統，支援多記事本分類、重點處理標記、狀態歸檔、圖片貼上、連結與匯出功能。" />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -17,9 +17,23 @@
       media="print"
       onload="this.media='all'"
     />
+    <style>
+      #boot-splash { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: #f8fafc; color: #0f172a; font-family: "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans TC", "Segoe UI", sans-serif; }
+      #boot-splash .logo { width: 56px; height: 56px; border-radius: 14px; background: #1d4ed8; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 28px; font-weight: 700; }
+      #boot-splash .name { font-size: 22px; font-weight: 700; letter-spacing: 0.04em; }
+      #boot-splash .hint { font-size: 13px; color: #64748b; display: flex; align-items: center; gap: 8px; }
+      #boot-splash .spin { width: 14px; height: 14px; border: 2px solid #cbd5e1; border-top-color: #1d4ed8; border-radius: 50%; animation: boot-spin 0.8s linear infinite; }
+      @keyframes boot-spin { to { transform: rotate(360deg); } }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="boot-splash">
+        <div class="logo">案</div>
+        <div class="name">立案進度紀錄筆記</div>
+        <div class="hint"><span class="spin"></span>正在開啟，請稍候…</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

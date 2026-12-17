@@ -11,9 +11,9 @@ import {
   Copy,
   Download,
   Edit2,
-  ExternalLink,
   Flame,
   FolderInput,
+  Pin,
   Hash,
   ImagePlus,
   Link2,
@@ -25,26 +25,39 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  CaseLink,
-  CaseMedia,
   CasePriority,
   CaseRecord,
   CaseTask,
   Notebook,
 } from '../types';
 import { SCHEMA_LIMITS } from '../types';
-import { formatTimestamp } from '../utils/exportCases';
-import { compressImageFile } from '../utils/imageCompress';
+import { formatTimestamp, getTimestampMillis } from '../utils/exportCases';
+import { isContentEmpty } from '../utils/richContent';
+import { RichContentEditor, type RichContentEditorHandle } from './RichContentEditor';
+import { RelatedCasePanel, RelatedCasesSection } from './RelatedCases';
+import { relatedCaseIdsOf } from '../services/localWorkspaceStore';
 import { clearLiveDraft, saveLiveDraft } from '../utils/localFsSync';
+import { registerFlusher } from '../desktop/flushRegistry';
+
+/** Edits are written to disk this long after the last keystroke. */
+const REALTIME_SAVE_DELAY_MS = 300;
 
 interface CaseEditorPaneProps {
   selectedCase: CaseRecord | null;
+  /** What to show when no case is open (e.g. "無案件", no search results). */
+  emptyState?: { title: string; description: string };
   notebooks: Notebook[];
   tasks: CaseTask[];
-  links: CaseLink[];
-  mediaList: CaseMedia[];
+  /** Every case and task, for the related-cases list and split view. */
+  allCases: CaseRecord[];
+  tasksByCase: Record<string, CaseTask[]>;
+  onAddRelated: (caseId: string, otherIds: string[]) => Promise<void>;
+  onRemoveRelated: (caseId: string, otherId: string) => Promise<void>;
+  onOpenCase: (caseId: string) => void;
+  onTogglePin: (caseId: string, pinned: boolean) => void;
+  /** Current search text: its matches are highlighted in the content. */
+  highlightQuery: string;
   existingTags: string[];
-  autoSaveIntervalSec: number;
   onBackMobile: () => void;
   onSaveCase: (
     caseId: string,
@@ -72,21 +85,20 @@ interface CaseEditorPaneProps {
   ) => Promise<void>;
   onOpenMoveTaskModal: (task: CaseTask) => void;
   onDeleteTask: (taskId: string) => Promise<void>;
-  onAddLink: (caseId: string, label: string, url: string) => Promise<void>;
-  onDeleteLink: (linkId: string) => Promise<void>;
-  onAddMedia: (caseId: string, caption: string, src: string) => Promise<void>;
-  onOpenLightbox: (media: CaseMedia) => void;
-  onDeleteMedia: (mediaId: string) => Promise<void>;
 }
 
 export function CaseEditorPane({
   selectedCase,
   notebooks,
   tasks,
-  links,
-  mediaList,
+  allCases,
+  tasksByCase,
+  onAddRelated,
+  onRemoveRelated,
+  onOpenCase,
+  onTogglePin,
+  highlightQuery,
   existingTags,
-  autoSaveIntervalSec,
   onBackMobile,
   onSaveCase,
   onMoveNotebook,
@@ -101,11 +113,7 @@ export function CaseEditorPane({
   onSwapTaskOrder,
   onOpenMoveTaskModal,
   onDeleteTask,
-  onAddLink,
-  onDeleteLink,
-  onAddMedia,
-  onOpenLightbox,
-  onDeleteMedia,
+  emptyState,
 }: CaseEditorPaneProps) {
   const [title, setTitle] = useState('');
   const [customerIssue, setCustomerIssue] = useState('');
@@ -114,6 +122,12 @@ export function CaseEditorPane({
   const [tags, setTags] = useState<string[]>([]);
   const [priority, setPriority] = useState<CasePriority>('normal');
   const [saveState, setSaveState] = useState<'saved' | 'dirty' | 'saving'>('saved');
+  // Which case the fields above currently hold. Right after switching cases the
+  // fields still contain the previous case for one render; nothing may be saved
+  // (or drafted) for the new case until they have been loaded.
+  const [loadedCaseId, setLoadedCaseId] = useState<string | null>(null);
+  // Related case shown in the split view on the right (相關案件).
+  const [relatedViewId, setRelatedViewId] = useState<string | null>(null);
 
   // Tag adder
   const [newTagInput, setNewTagInput] = useState('');
@@ -128,17 +142,14 @@ export function CaseEditorPane({
   const [linkLabel, setLinkLabel] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
 
-  // Image URL adder & paste status
-  const [showImageUrlForm, setShowImageUrlForm] = useState(false);
-  const [imageUrlInput, setImageUrlInput] = useState('');
-  const [imageCaptionInput, setImageCaptionInput] = useState('');
+  // Inline image status
   const [mediaBusy, setMediaBusy] = useState(false);
   const [mediaNotice, setMediaNotice] = useState<string | null>(null);
   const [headerClipboardNotice, setHeaderClipboardNotice] = useState<string | null>(null);
 
   const caseCodeInputRef = useRef<HTMLInputElement | null>(null);
   const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const contentEditorRef = useRef<RichContentEditorHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeCaseIdRef = useRef<string | null>(null);
   const latestDraftRef = useRef<{
@@ -152,6 +163,7 @@ export function CaseEditorPane({
     priority: CasePriority;
     dirty: boolean;
     readOnly: boolean;
+    baseUpdatedAt: number;
   } | null>(null);
   const onSaveCaseRef = useRef(onSaveCase);
   onSaveCaseRef.current = onSaveCase;
@@ -160,8 +172,10 @@ export function CaseEditorPane({
   const isTrashed = selectedCase?.status === 'trashed';
   const isReadOnly = isArchived || isTrashed;
 
+  const fieldsLoaded = selectedCase !== null && loadedCaseId === selectedCase.id;
   const hasUnsavedChanges =
     selectedCase !== null &&
+    fieldsLoaded &&
     (title !== selectedCase.title ||
       customerIssue !== (selectedCase.customerIssue ?? '') ||
       caseCode !== selectedCase.caseCode ||
@@ -170,7 +184,7 @@ export function CaseEditorPane({
       JSON.stringify(tags) !== JSON.stringify(selectedCase.tags));
 
   // Keep latest draft snapshot ref updated synchronously for switch/unload flushes
-  if (selectedCase && activeCaseIdRef.current === selectedCase.id) {
+  if (selectedCase && fieldsLoaded && activeCaseIdRef.current === selectedCase.id) {
     latestDraftRef.current = {
       caseId: selectedCase.id,
       fallbackCode: selectedCase.caseCode,
@@ -182,6 +196,7 @@ export function CaseEditorPane({
       priority,
       dirty: hasUnsavedChanges,
       readOnly: isReadOnly,
+      baseUpdatedAt: getTimestampMillis(selectedCase.updatedAt),
     };
   }
 
@@ -206,6 +221,7 @@ export function CaseEditorPane({
     if (!selectedCase) {
       activeCaseIdRef.current = null;
       latestDraftRef.current = null;
+      setLoadedCaseId(null);
       return;
     }
     const switchedCase = activeCaseIdRef.current !== selectedCase.id;
@@ -218,16 +234,19 @@ export function CaseEditorPane({
       setContent(selectedCase.content);
       setTags(selectedCase.tags);
       setPriority(selectedCase.priority);
+      setLoadedCaseId(selectedCase.id);
+      setRelatedViewId(null);
       setSaveState('saved');
       setEditingTaskId(null);
       setNewTaskTitle('');
       setShowLinkForm(false);
-      setShowImageUrlForm(false);
+      setLinkLabel('');
+      setLinkUrl('');
       setMediaNotice(null);
       setHeaderClipboardNotice(null);
 
       // Auto-focus subject input when opening a newly created blank case
-      if (!selectedCase.title.trim() && !initialIssue.trim() && !selectedCase.content.trim()) {
+      if (!selectedCase.title.trim() && !initialIssue.trim() && isContentEmpty(selectedCase.content)) {
         requestAnimationFrame(() => {
           titleInputRef.current?.focus();
         });
@@ -260,7 +279,7 @@ export function CaseEditorPane({
     }
   };
 
-  // Synchronous keystroke crash-recovery mirror + configurable auto-save timer
+  // Keystroke crash-recovery mirror + real-time save shortly after typing pauses
   useEffect(() => {
     if (!selectedCase || isReadOnly || !hasUnsavedChanges) {
       return;
@@ -275,19 +294,19 @@ export function CaseEditorPane({
       tags,
       priority,
       updatedAt: Date.now(),
+      baseUpdatedAt: getTimestampMillis(selectedCase.updatedAt),
     });
 
-    const delayMs = Math.max(400, Math.min(3600_000, (autoSaveIntervalSec || 2) * 1000));
     const timer = window.setTimeout(() => {
       void commitSave();
-    }, delayMs);
+    }, REALTIME_SAVE_DELAY_MS);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [title, customerIssue, caseCode, content, tags, priority, selectedCase?.id, autoSaveIntervalSec]);
+  }, [title, customerIssue, caseCode, content, tags, priority, selectedCase?.id, selectedCase?.updatedAt, loadedCaseId]);
 
-  // Flush unsaved edits immediately when tab hides or browser closes
+  // Flush unsaved edits immediately when the window hides or closes
   useEffect(() => {
-    const flushNow = () => {
+    const flushNow = async (): Promise<void> => {
       const d = latestDraftRef.current;
       if (!d || !d.dirty || d.readOnly) return;
       saveLiveDraft({
@@ -299,33 +318,38 @@ export function CaseEditorPane({
         tags: d.tags,
         priority: d.priority,
         updatedAt: Date.now(),
+        baseUpdatedAt: d.baseUpdatedAt,
       });
-      void onSaveCaseRef
-        .current(d.caseId, {
-          title: d.title.trim(),
-          customerIssue: d.customerIssue,
-          caseCode: d.caseCode.trim() || d.fallbackCode,
-          content: d.content,
-          tags: d.tags,
-          priority: d.priority,
-        })
-        .then(() => {
-          clearLiveDraft(d.caseId);
-        });
+      await onSaveCaseRef.current(d.caseId, {
+        title: d.title.trim(),
+        customerIssue: d.customerIssue,
+        caseCode: d.caseCode.trim() || d.fallbackCode,
+        content: d.content,
+        tags: d.tags,
+        priority: d.priority,
+      });
+      clearLiveDraft(d.caseId);
+    };
+    const flushQuietly = () => {
+      void flushNow().catch(() => {
+        // the crash-recovery draft above is still in place
+      });
     };
 
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        flushNow();
+        flushQuietly();
       }
     };
 
-    window.addEventListener('beforeunload', flushNow);
-    window.addEventListener('pagehide', flushNow);
+    const unregister = registerFlusher(flushNow);
+    window.addEventListener('beforeunload', flushQuietly);
+    window.addEventListener('pagehide', flushQuietly);
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
-      window.removeEventListener('beforeunload', flushNow);
-      window.removeEventListener('pagehide', flushNow);
+      unregister();
+      window.removeEventListener('beforeunload', flushQuietly);
+      window.removeEventListener('pagehide', flushQuietly);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
@@ -347,9 +371,12 @@ export function CaseEditorPane({
     return (
       <main className="hidden lg:flex flex-1 h-full items-center justify-center cn-surface px-8">
         <div className="max-w-sm text-center">
-          <h2 className="text-base font-semibold cn-text mb-1.5">選擇左側案件以檢視或編輯</h2>
+          <h2 className="text-base font-semibold cn-text mb-1.5">
+            {emptyState?.title ?? '選擇左側案件以檢視或編輯'}
+          </h2>
           <p className="text-sm cn-text-muted leading-relaxed">
-            您可以在左側切換「未處理」、「重點處理」或「已歸檔」視圖，亦可點擊右上方「新增案件」立即立案。
+            {emptyState?.description ??
+              '您可以在左側切換「未處理」、「重點處理」或「已歸檔」視圖，亦可點擊右上方「新增案件」立即立案。'}
           </p>
         </div>
       </main>
@@ -485,33 +512,7 @@ export function CaseEditorPane({
 
   const handleInsertTimestamp = () => {
     if (isReadOnly) return;
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = String(now.getMonth() + 1).padStart(2, '0');
-    const d = String(now.getDate()).padStart(2, '0');
-    const h = String(now.getHours()).padStart(2, '0');
-    const min = String(now.getMinutes()).padStart(2, '0');
-    const stamp = `[${y}/${m}/${d} ${h}:${min}] `;
-
-    const el = textareaRef.current;
-    if (!el) {
-      setContent((prev) => (prev ? `${prev}\n${stamp}` : stamp));
-      return;
-    }
-
-    const start = el.selectionStart ?? content.length;
-    const end = el.selectionEnd ?? content.length;
-    const before = content.slice(0, start);
-    const after = content.slice(end);
-    const prefix = before && !before.endsWith('\n') ? '\n' : '';
-    const next = `${before}${prefix}${stamp}${after}`;
-    setContent(next);
-
-    requestAnimationFrame(() => {
-      el.focus();
-      const pos = before.length + prefix.length + stamp.length;
-      el.setSelectionRange(pos, pos);
-    });
+    contentEditorRef.current?.insertTimestamp();
   };
 
   const handleAddTag = (tagToAdd: string) => {
@@ -554,66 +555,11 @@ export function CaseEditorPane({
     await onArchiveCase(selectedCase.id);
   };
 
-  const handleUploadImageBlob = async (blob: Blob, defaultCaption: string) => {
-    setMediaBusy(true);
-    setMediaNotice(null);
-    try {
-      const compressedDataUrl = await compressImageFile(blob);
-      await onAddMedia(selectedCase.id, defaultCaption, compressedDataUrl);
-      setMediaNotice('圖片已自動壓縮並附加至本案件');
-      setTimeout(() => setMediaNotice(null), 2600);
-    } catch (err) {
-      setMediaNotice(err instanceof Error ? err.message : '圖片處理失敗');
-    } finally {
-      setMediaBusy(false);
-    }
-  };
-
-  const handlePaste = async (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-
-    for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
-        e.preventDefault();
-        const file = item.getAsFile();
-        if (file) {
-          const nowStr = new Date().toLocaleTimeString('zh-TW', {
-            hour: '2-digit',
-            minute: '2-digit',
-          });
-          await handleUploadImageBlob(file, `剪貼簿貼圖 ${nowStr}`);
-        }
-        return;
-      }
-    }
-  };
-
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
-    for (const file of Array.from(files)) {
-      if (file.type.startsWith('image/')) {
-        await handleUploadImageBlob(file, file.name.replace(/\.[^.]+$/, ''));
-      }
-    }
+    const files = Array.from(e.target.files ?? []).filter((f) => f.type.startsWith('image/'));
     e.target.value = '';
-  };
-
-  const handleAddImageUrl = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = imageUrlInput.trim();
-    if (!raw) return;
-    const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-    setMediaBusy(true);
-    try {
-      await onAddMedia(selectedCase.id, imageCaptionInput.trim() || '圖片連結', normalized);
-      setImageUrlInput('');
-      setImageCaptionInput('');
-      setShowImageUrlForm(false);
-    } finally {
-      setMediaBusy(false);
-    }
+    if (files.length === 0) return;
+    await contentEditorRef.current?.insertImageFiles(files);
   };
 
   const handleAddTaskSubmit = async (e: React.FormEvent) => {
@@ -624,23 +570,30 @@ export function CaseEditorPane({
     setNewTaskTitle('');
   };
 
-  const handleAddLinkSubmit = async (e: React.FormEvent) => {
+  const handleAddLinkSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!linkUrl.trim()) return;
-    await onAddLink(selectedCase.id, linkLabel.trim() || linkUrl.trim(), linkUrl.trim());
+    contentEditorRef.current?.insertLink(linkUrl, linkLabel);
     setLinkLabel('');
     setLinkUrl('');
     setShowLinkForm(false);
   };
 
+  const relatedIds = relatedCaseIdsOf(selectedCase.id, allCases);
+  const relatedCases = relatedIds
+    .map((id) => allCases.find((c) => c.id === id))
+    .filter((c): c is CaseRecord => Boolean(c))
+    .sort((a, b) => a.caseCode.localeCompare(b.caseCode));
+  const relatedView =
+    relatedViewId && relatedIds.includes(relatedViewId)
+      ? allCases.find((c) => c.id === relatedViewId) ?? null
+      : null;
+
   const sortedTasks = [...tasks].sort((a, b) => a.sortOrder - b.sortOrder);
   const doneTaskCount = sortedTasks.filter((t) => t.completed).length;
 
   return (
-    <main
-      className="flex-1 h-full flex flex-col cn-surface min-w-0"
-      onPaste={handlePaste}
-    >
+    <main className="flex-1 h-full flex flex-col cn-surface min-w-0">
       {/* Top Document Action Toolbar */}
       <div className="px-4 lg:px-6 py-2.5 border-b cn-border flex items-center justify-between gap-3 cn-surface flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
@@ -687,6 +640,22 @@ export function CaseEditorPane({
             />
             {priority === 'high' ? '重點處理中' : '一般處理'}
           </button>
+
+          {/* Pin (置頂) */}
+          {!isTrashed && (
+            <button
+              type="button"
+              onClick={() => onTogglePin(selectedCase.id, !selectedCase.pinned)}
+              aria-pressed={!!selectedCase.pinned}
+              title={selectedCase.pinned ? '取消置頂' : '置頂：固定在記事本與列表的最上方'}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                selectedCase.pinned ? 'cn-accent-soft cn-border' : 'cn-surface cn-border cn-text-secondary hover:opacity-90'
+              }`}
+            >
+              <Pin className={`w-3.5 h-3.5 ${selectedCase.pinned ? 'fill-current' : 'cn-text-muted'}`} />
+              {selectedCase.pinned ? '已置頂' : '置頂'}
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -700,30 +669,22 @@ export function CaseEditorPane({
                   ? 'cn-accent-soft'
                   : 'cn-text-muted hover:cn-text'
               }`}
-              title={`立即保存（Ctrl+S）｜目前設定每 ${
-                autoSaveIntervalSec >= 60 && autoSaveIntervalSec % 60 === 0
-                  ? `${autoSaveIntervalSec / 60} 分鐘`
-                  : `${autoSaveIntervalSec} 秒`
-              }自動寫入，並已開啟即時防當機草稿保護`}
+              title="編輯內容會在停止輸入後立即寫入硬碟（也可按 Ctrl+S 立即保存）"
             >
               {saveState === 'saving' ? (
                 <>
                   <Save className="w-3.5 h-3.5" />
-                  正在保存...
+                  存檔中…
                 </>
               ) : saveState === 'dirty' ? (
                 <>
                   <Save className="w-3.5 h-3.5" />
-                  立即保存
+                  編輯中…
                 </>
               ) : (
                 <>
                   <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  已即時保存（
-                  {autoSaveIntervalSec >= 60 && autoSaveIntervalSec % 60 === 0
-                    ? `${autoSaveIntervalSec / 60}分`
-                    : `${autoSaveIntervalSec}秒`}
-                  ）
+                  已存檔
                 </>
               )}
             </button>
@@ -841,7 +802,8 @@ export function CaseEditorPane({
       )}
 
       {/* Scrollable Document Body */}
-      <div className="flex-1 overflow-y-auto px-5 lg:px-10 py-6">
+      <div className="flex-1 flex min-h-0">
+      <div className="flex-1 min-w-0 overflow-y-auto px-5 lg:px-10 py-6">
         <div className="max-w-3xl mx-auto space-y-6">
           {/* Case Code & Timestamps */}
           <div className="flex flex-wrap items-center justify-between gap-3 text-xs cn-text-muted">
@@ -1056,7 +1018,7 @@ export function CaseEditorPane({
           <div>
             <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
               <label className="text-xs font-semibold cn-text-muted">
-                處理內容與簡易紀錄（支援直接 Ctrl+V 貼上剪貼簿圖片）
+                處理內容與簡易紀錄（可 Ctrl+V 貼上截圖、網址或程式碼，點連結即開啟）
               </label>
 
               {!isReadOnly && (
@@ -1089,17 +1051,79 @@ export function CaseEditorPane({
               )}
             </div>
 
-            <textarea
-              ref={textareaRef}
-              disabled={isReadOnly}
-              maxLength={SCHEMA_LIMITS.CASE_CONTENT_MAX}
-              value={content}
-              onChange={(e) => setContent(e.target.value)}
-              onBlur={() => void commitSave()}
-              placeholder="在此記錄案件細節、處理進度與重點備註...（可直接按「插入時間紀錄」快速登記處理時間）"
-              rows={10}
-              className="w-full min-h-[240px] p-4 cn-editor-prose cn-text placeholder:cn-text-muted placeholder:opacity-50 cn-surface-alt border cn-border rounded-xl focus:outline-none focus:cn-surface resize-y disabled:opacity-80"
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleFileChange}
+              className="hidden"
             />
+
+            {showLinkForm && !isReadOnly && (
+              <form
+                onSubmit={handleAddLinkSubmit}
+                className="mb-2 p-3 cn-surface-alt border cn-border rounded-xl flex flex-wrap items-center gap-2"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  maxLength={SCHEMA_LIMITS.LINK_URL_MAX}
+                  value={linkUrl}
+                  onChange={(e) => setLinkUrl(e.target.value)}
+                  placeholder="網址 https://..."
+                  className="flex-[2] min-w-[220px] px-3 py-1.5 text-sm cn-surface border cn-border cn-text rounded-lg focus:outline-none"
+                />
+                <input
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.LINK_LABEL_MAX}
+                  value={linkLabel}
+                  onChange={(e) => setLinkLabel(e.target.value)}
+                  placeholder="顯示文字（選填，空白則顯示網址）"
+                  className="flex-1 min-w-[160px] px-3 py-1.5 text-sm cn-surface border cn-border cn-text rounded-lg focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-3.5 py-1.5 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer whitespace-nowrap"
+                >
+                  插入連結
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowLinkForm(false)}
+                  className="px-2.5 py-1.5 text-xs cn-text-muted hover:opacity-80 cursor-pointer"
+                >
+                  取消
+                </button>
+              </form>
+            )}
+
+            {(mediaBusy || mediaNotice) && (
+              <div className="mb-2 px-3 py-2 rounded-lg cn-accent-soft border cn-border text-xs">
+                {mediaBusy ? '正在壓縮並插入圖片...' : mediaNotice}
+              </div>
+            )}
+
+            <div
+              className={`w-full p-4 cn-surface-alt border cn-border rounded-xl focus-within:cn-surface ${
+                isReadOnly ? 'opacity-80' : ''
+              }`}
+            >
+              <RichContentEditor
+                key={selectedCase.id}
+                ref={contentEditorRef}
+                initialContent={selectedCase.content}
+                editable={!isReadOnly}
+                toolbar
+                highlightQuery={highlightQuery}
+                placeholder="在此記錄案件細節、處理進度與重點備註...（可貼上截圖、網址；按「插入時間紀錄」快速登記處理時間）"
+                onChange={setContent}
+                onBlur={() => void commitSave()}
+                onImageBusy={setMediaBusy}
+                onImageNotice={setMediaNotice}
+              />
+            </div>
           </div>
 
           {/* ---------------------------------------------------------------- */}
@@ -1289,236 +1313,37 @@ export function CaseEditorPane({
             )}
           </section>
 
-          {/* ---------------------------------------------------------------- */}
-          {/* Reference Links Section (相關連結)                                */}
-          {/* ---------------------------------------------------------------- */}
-          <section className="pt-5 border-t cn-border">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-semibold cn-text">
-                相關連結 <span className="font-mono tabular-nums text-xs cn-text-muted font-normal ml-1">{links.length}</span>
-              </h3>
-              {!isTrashed && (
-                <button
-                  type="button"
-                  onClick={() => setShowLinkForm((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs font-medium cn-accent-text hover:opacity-80 cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  新增連結
-                </button>
-              )}
-            </div>
+          <RelatedCasesSection
+            currentCase={selectedCase}
+            related={relatedCases}
+            allCases={allCases}
+            notebooks={notebooks}
+            activeId={relatedView?.id ?? null}
+            canEdit={!isTrashed}
+            onShow={(id) => setRelatedViewId((prev) => (prev === id ? null : id))}
+            onAdd={(ids) => onAddRelated(selectedCase.id, ids)}
+            onRemove={async (id) => {
+              if (relatedViewId === id) setRelatedViewId(null);
+              await onRemoveRelated(selectedCase.id, id);
+            }}
+          />
 
-            {showLinkForm && (
-              <form
-                onSubmit={handleAddLinkSubmit}
-                className="mb-3 p-3 cn-surface-alt border cn-border rounded-xl flex flex-wrap items-center gap-2"
-              >
-                <input
-                  type="text"
-                  maxLength={SCHEMA_LIMITS.LINK_LABEL_MAX}
-                  value={linkLabel}
-                  onChange={(e) => setLinkLabel(e.target.value)}
-                  placeholder="連結名稱（例如：Google 雲端文件）"
-                  className="flex-1 min-w-[160px] px-3 py-1.5 text-sm cn-surface border cn-border cn-text rounded-lg focus:outline-none"
-                />
-                <input
-                  type="text"
-                  required
-                  maxLength={SCHEMA_LIMITS.LINK_URL_MAX}
-                  value={linkUrl}
-                  onChange={(e) => setLinkUrl(e.target.value)}
-                  placeholder="https://..."
-                  className="flex-[2] min-w-[220px] px-3 py-1.5 text-sm cn-surface border cn-border cn-text rounded-lg focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="px-3.5 py-1.5 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer whitespace-nowrap"
-                >
-                  儲存連結
-                </button>
-              </form>
-            )}
-
-            {links.length > 0 ? (
-              <div className="space-y-1.5">
-                {links.map((lk) => (
-                  <div
-                    key={lk.id}
-                    className="flex items-center justify-between gap-3 px-3.5 py-2 border cn-border rounded-lg hover:bg-slate-500/5 transition-colors"
-                  >
-                    <a
-                      href={lk.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-2 text-sm font-medium cn-accent-text hover:underline min-w-0 flex-1"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{lk.label}</span>
-                      <span className="text-xs cn-text-muted font-normal truncate hidden sm:inline">
-                        {lk.url}
-                      </span>
-                    </a>
-                    {!isTrashed && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteLink(lk.id)}
-                        title="移除連結"
-                        className="p-1 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            ) : (
-              !showLinkForm && (
-                <p className="text-xs cn-text-muted">可附加外部網頁、系統單號或雲端資料夾連結。</p>
-              )
-            )}
-          </section>
-
-          {/* ---------------------------------------------------------------- */}
-          {/* Attached Images Section (附圖紀錄 — 支援 Ctrl+V 貼上 / 上傳 / 網址) */}
-          {/* ---------------------------------------------------------------- */}
-          <section className="pt-5 border-t cn-border pb-8">
-            <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-              <h3 className="text-sm font-semibold cn-text">
-                附圖紀錄 <span className="font-mono tabular-nums text-xs cn-text-muted font-normal ml-1">{mediaList.length}</span>
-              </h3>
-              {!isTrashed && (
-                <div className="flex items-center gap-2">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    onChange={handleFileChange}
-                    className="hidden"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={mediaBusy}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border hover:opacity-90 rounded-md cursor-pointer"
-                  >
-                    <ImagePlus className="w-3.5 h-3.5 cn-accent-text" />
-                    選擇圖片
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowImageUrlForm((v) => !v)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cn-text-secondary cn-surface-alt border cn-border hover:opacity-90 rounded-md cursor-pointer"
-                  >
-                    <Link2 className="w-3.5 h-3.5 cn-accent-text" />
-                    圖片網址
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {mediaNotice && (
-              <div className="mb-3 px-3 py-2 rounded-lg cn-accent-soft border cn-border text-xs">
-                {mediaNotice}
-              </div>
-            )}
-
-            {showImageUrlForm && (
-              <form
-                onSubmit={handleAddImageUrl}
-                className="mb-3 p-3 cn-surface-alt border cn-border rounded-xl flex flex-wrap items-center gap-2"
-              >
-                <input
-                  type="text"
-                  required
-                  value={imageUrlInput}
-                  onChange={(e) => setImageUrlInput(e.target.value)}
-                  placeholder="貼上圖片網址 (https://...)"
-                  className="flex-[2] min-w-[200px] px-3 py-1.5 text-sm cn-surface border cn-border cn-text rounded-lg focus:outline-none"
-                />
-                <input
-                  type="text"
-                  maxLength={SCHEMA_LIMITS.MEDIA_CAPTION_MAX}
-                  value={imageCaptionInput}
-                  onChange={(e) => setImageCaptionInput(e.target.value)}
-                  placeholder="圖片說明（選填）"
-                  className="flex-1 min-w-[140px] px-3 py-1.5 text-sm cn-surface border cn-border cn-text rounded-lg focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={mediaBusy}
-                  className="px-3.5 py-1.5 text-xs font-semibold text-white cn-accent-bg rounded-lg cursor-pointer whitespace-nowrap"
-                >
-                  附加圖片
-                </button>
-              </form>
-            )}
-
-            {mediaList.length > 0 ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                {mediaList.map((m) => (
-                  <div
-                    key={m.id}
-                    className="group relative border cn-border rounded-xl overflow-hidden cn-surface-alt"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onOpenLightbox(m)}
-                      className="block w-full aspect-4/3 overflow-hidden cursor-pointer"
-                    >
-                      <img
-                        src={m.src}
-                        alt={m.caption || '案件附圖'}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover group-hover:scale-103 transition-transform duration-200"
-                      />
-                    </button>
-                    <div className="px-2.5 py-1.5 cn-surface border-t cn-border flex items-center justify-between gap-2">
-                      <span className="text-xs cn-text-secondary truncate">
-                        {m.caption || '未命名圖片'}
-                      </span>
-                      {!isTrashed && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteMedia(m.id)}
-                          className="p-1 cn-text-muted hover:text-red-600 dark:hover:text-red-400 rounded cursor-pointer shrink-0"
-                          title="刪除圖片"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div
-                onDragOver={(e) => {
-                  if (!isTrashed) e.preventDefault();
-                }}
-                onDrop={async (e) => {
-                  if (isTrashed) return;
-                  e.preventDefault();
-                  const files = e.dataTransfer?.files;
-                  if (!files) return;
-                  for (const file of Array.from(files)) {
-                    if (file.type.startsWith('image/')) {
-                      await handleUploadImageBlob(file, file.name.replace(/\.[^.]+$/, ''));
-                    }
-                  }
-                }}
-                className="border border-dashed cn-border rounded-xl px-4 py-6 text-center text-xs cn-text-muted cn-surface-alt"
-              >
-                {isTrashed
-                  ? '此案件位於回收桶中，尚無附圖'
-                  : mediaBusy
-                  ? '正在壓縮並儲存圖片...'
-                  : '可直接在此頁面按 Ctrl+V / Cmd+V 貼上截圖，或拖曳圖片檔案至此處'}
-              </div>
-            )}
-          </section>
+          <div className="pb-8" />
         </div>
+      </div>
+      {relatedView && (
+        <RelatedCasePanel
+          highlightQuery={highlightQuery}
+          relatedCase={relatedView}
+          tasks={tasksByCase[relatedView.id] ?? []}
+          notebooks={notebooks}
+          onClose={() => setRelatedViewId(null)}
+          onOpen={(id) => {
+            setRelatedViewId(null);
+            onOpenCase(id);
+          }}
+        />
+      )}
       </div>
     </main>
   );

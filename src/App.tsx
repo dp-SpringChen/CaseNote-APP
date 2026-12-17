@@ -4,7 +4,7 @@ import {
   Columns3,
   Download,
   FilePlus2,
-  LayoutPanelLeft,
+  ListTree,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
@@ -19,18 +19,18 @@ import {
 import {
   archiveCase,
   createCase,
-  createCaseLink,
-  createCaseMedia,
   createNotebook,
   createTask,
   deleteCaseCascade,
-  deleteCaseLink,
-  deleteCaseMedia,
   deleteNotebookAndHandleCases,
   deleteTask,
   emptyTrashCascade,
   importWorkspaceBundle,
   loadWorkspaceSnapshot,
+  migrateAttachmentsIntoContent,
+  addRelatedCases,
+  setCasePinned,
+  removeRelatedCase,
   moveCaseToNotebook,
   moveCaseToTrash,
   moveTaskToCase,
@@ -41,7 +41,6 @@ import {
   toggleCasePriority,
   toggleTaskCompleted,
   updateCaseDetails,
-  updateCaseMediaCaption,
   updateNotebook,
   updateTaskTitle,
 } from './services/localWorkspaceStore';
@@ -55,6 +54,7 @@ import {
   type FontFamilyOption,
   type Notebook,
   type NotebookColor,
+  type NotebookSortMode,
   type SortMode,
   type UserPreferences,
   type ViewMode,
@@ -63,11 +63,11 @@ import { Sidebar } from './components/Sidebar';
 import { CaseListPane } from './components/CaseListPane';
 import { ResizeHandle } from './components/ResizeHandle';
 import { CaseEditorPane } from './components/CaseEditorPane';
+import { CaseTreePane } from './components/CaseTreePane';
 import {
   ConfirmDeleteModal,
   DeleteNotebookModal,
   ExportModal,
-  ImageLightboxModal,
   MoveTaskModal,
   NotebookModal,
 } from './components/Modals';
@@ -89,6 +89,28 @@ import {
   type LocalBridgeStatus,
 } from './utils/localFsSync';
 import { APP_VERSION } from './version';
+import { NOTEBOOK_SORT_LABEL, SORT_MODE_LABEL } from './types';
+
+/**
+ * Name order like Windows Explorer: numbers (by value), then letters A→Z
+ * (case-insensitive), then Chinese (by the zh-Hant collation).
+ */
+const RECENT_MAX = 10;
+const EN_COLLATOR = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+const ZH_COLLATOR = new Intl.Collator('zh-Hant', { numeric: true, sensitivity: 'base' });
+const startsWithCjk = (s: string) => /^[\u2E80-\u9FFF\uF900-\uFAFF]/.test(s);
+const NAME_COLLATOR = {
+  compare(a: string, b: string): number {
+    const ca = startsWithCjk(a);
+    const cb = startsWithCjk(b);
+    if (ca !== cb) return ca ? 1 : -1;
+    return (ca ? ZH_COLLATOR : EN_COLLATOR).compare(a, b);
+  },
+};
+import { contentToPlainText } from './utils/richContent';
+import { getDesktopApi } from './desktop/desktopApi';
+
+const desktopApi = getDesktopApi();
 
 const FONT_CSS_MAP: Record<FontFamilyOption, string> = {
   sans: '"Plus Jakarta Sans", "Noto Sans TC", "Microsoft JhengHei UI", "Microsoft JhengHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
@@ -112,7 +134,39 @@ export default function App() {
   const [selectedNotebookId, setSelectedNotebookId] = useState<string | 'all'>('all');
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortMode, setSortMode] = useState<SortMode>('updatedDesc');
+  const [sortPrefs, setSortPrefs] = useState<{ cases: SortMode; notebooks: NotebookSortMode }>(() => {
+    const fallback = { cases: 'updatedDesc' as SortMode, notebooks: 'manual' as NotebookSortMode };
+    try {
+      const raw = localStorage.getItem('casenote_sort_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          cases: parsed.cases in SORT_MODE_LABEL ? parsed.cases : fallback.cases,
+          notebooks: parsed.notebooks in NOTEBOOK_SORT_LABEL ? parsed.notebooks : fallback.notebooks,
+        };
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return fallback;
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('casenote_sort_v1', JSON.stringify(sortPrefs));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [sortPrefs]);
+  const sortMode = sortPrefs.cases;
+  const notebookSortMode = sortPrefs.notebooks;
+  const setSortMode = useCallback(
+    (mode: SortMode) => setSortPrefs((p) => ({ ...p, cases: mode })),
+    []
+  );
+  const setNotebookSortMode = useCallback(
+    (mode: NotebookSortMode) => setSortPrefs((p) => ({ ...p, notebooks: mode })),
+    []
+  );
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
 
   // Mobile responsive state
@@ -258,11 +312,10 @@ export default function App() {
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
-  const [lightboxMedia, setLightboxMedia] = useState<CaseMedia | null>(null);
   const [seeding, setSeeding] = useState(false);
 
   const reloadWorkspace = useCallback(async () => {
-    const snap = await loadWorkspaceSnapshot();
+    const snap = await migrateAttachmentsIntoContent(await loadWorkspaceSnapshot());
     setNotebooks(snap.notebooks);
     setCases(snap.cases);
     setTasks(snap.tasks);
@@ -281,7 +334,22 @@ export default function App() {
           const target = finalSnap.cases.find(
             (c) => c.id === draft.caseId && c.status !== 'trashed'
           );
-          if (target && draft.updatedAt > getTimestampMillis(target.updatedAt)) {
+          // Only recover a draft that was edited from the version still stored:
+          // if the case was saved after the draft was taken, the draft is stale.
+          const draftDiffers =
+            target !== undefined &&
+            (draft.title !== target.title ||
+              draft.customerIssue !== (target.customerIssue ?? '') ||
+              draft.content !== target.content ||
+              draft.caseCode !== target.caseCode ||
+              draft.priority !== target.priority ||
+              JSON.stringify(draft.tags) !== JSON.stringify(target.tags));
+          if (
+            target &&
+            draftDiffers &&
+            draft.baseUpdatedAt !== undefined &&
+            draft.baseUpdatedAt === getTimestampMillis(target.updatedAt)
+          ) {
             await updateCaseDetails(draft.caseId, {
               title: draft.title,
               customerIssue: draft.customerIssue,
@@ -304,6 +372,9 @@ export default function App() {
             clearLiveDraft();
           }
         }
+        // Links and images used to live in separate lists below the content;
+        // since v2.3 they are part of the content itself.
+        finalSnap = await migrateAttachmentsIntoContent(finalSnap);
         if (active) {
           setNotebooks(finalSnap.notebooks);
           setCases(finalSnap.cases);
@@ -354,10 +425,37 @@ export default function App() {
     return map;
   }, [media]);
 
-  const activeCaseMedia = useMemo(
-    () => (selectedCaseId ? mediaByCase[selectedCaseId] ?? [] : []),
-    [mediaByCase, selectedCaseId]
-  );
+
+  // Desktop: show startup notices and import a legacy casenote-data.json once.
+  const desktopStartupDoneRef = useRef(false);
+  useEffect(() => {
+    if (!desktopApi || !workspaceReady || desktopStartupDoneRef.current) return;
+    desktopStartupDoneRef.current = true;
+    void (async () => {
+      try {
+        const info = await desktopApi.getInfo();
+        const notices = [...info.startupNotices];
+        if (info.legacyImport) {
+          const bundle = parseImportFile('casenote-data.json', info.legacyImport.content);
+          const res = await importWorkspaceBundle(bundle, {
+            target: { mode: 'original' },
+            fallbackNotebookId: null,
+            duplicateStrategy: 'skip',
+          });
+          await desktopApi.markLegacyImported();
+          await reloadWorkspace();
+          notices.push(
+            `已從舊版資料檔匯入 ${res.importedCases} 筆案件（${info.legacyImport.path}，原檔已改名保留）。`
+          );
+        }
+        if (notices.length > 0) setRecoveryNotice(notices.join('\n'));
+      } catch (err) {
+        setRecoveryNotice(
+          `啟動檢查時發生問題：${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    })();
+  }, [workspaceReady, reloadWorkspace]);
 
   // Auto-restore from CaseNoteData/casenote-data.json if browser IndexedDB is empty
   const diskHydrateAttemptedRef = useRef(false);
@@ -393,10 +491,9 @@ export default function App() {
           if (bundle.cases.length === 0 && bundle.notebooks.length === 0) continue;
 
           await importWorkspaceBundle(bundle, {
-            existingNotebooks: [],
-            existingCases: [],
+            target: { mode: 'original' },
             fallbackNotebookId: null,
-            skipDuplicateCodes: false,
+            duplicateStrategy: 'copy',
           });
           if (!active) return;
           await reloadWorkspace();
@@ -511,7 +608,8 @@ export default function App() {
   const lastAutoBackupDigestRef = useRef<string>('');
 
   useEffect(() => {
-    if (!workspaceReady) return;
+    // Desktop build: backups are made by the main process (see electron/backup.ts).
+    if (!workspaceReady || desktopApi) return;
     const intervalMin = preferences.autoBackupIntervalMin;
     if (!intervalMin || intervalMin <= 0) return;
 
@@ -650,74 +748,115 @@ export default function App() {
       .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, 'zh-Hant'));
   }, [cases]);
 
-  // Filtered & sorted case list
-  const filteredCases = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = cases.filter((c) => {
-      if (viewMode === 'trash') {
-        if (c.status !== 'trashed') return false;
-      } else {
-        if (c.status === 'trashed') return false;
-        if (viewMode === 'pending' && c.status !== 'pending') return false;
-        if (viewMode === 'priority' && (c.status !== 'pending' || c.priority !== 'high')) {
-          return false;
-        }
-        if (viewMode === 'archived' && c.status !== 'archived') return false;
-
-        if (selectedNotebookId !== 'all' && c.notebookId !== selectedNotebookId) {
-          return false;
-        }
-
-        if (selectedTag && !c.tags.includes(selectedTag)) {
-          return false;
-        }
+  // Notebooks in the chosen order ("最近編輯" = the notebook or any of its cases).
+  const sortedNotebooks = useMemo(() => {
+    if (notebookSortMode === 'manual') return notebooks;
+    const list = [...notebooks];
+    if (notebookSortMode === 'updatedDesc') {
+      const lastEdit = new Map<string, number>();
+      for (const nb of notebooks) lastEdit.set(nb.id, getTimestampMillis(nb.updatedAt));
+      for (const c of cases) {
+        if (c.status === 'trashed') continue;
+        const t = getTimestampMillis(c.updatedAt);
+        if (t > (lastEdit.get(c.notebookId) ?? Infinity)) lastEdit.set(c.notebookId, t);
       }
+      return list.sort((a, b) => (lastEdit.get(b.id) ?? 0) - (lastEdit.get(a.id) ?? 0));
+    }
+    const dir = notebookSortMode === 'nameDesc' ? -1 : 1;
+    return list.sort((a, b) => dir * NAME_COLLATOR.compare(a.name.trim(), b.name.trim()));
+  }, [notebooks, cases, notebookSortMode]);
 
-      if (q) {
-        const cTasks = tasksByCase[c.id] ?? [];
-        const cLinks = linksByCase[c.id] ?? [];
-        const haystack = [
-          c.caseCode,
-          c.title,
-          c.customerIssue ?? '',
-          c.content,
-          ...c.tags,
-          ...cTasks.map((t) => t.title),
-          ...cLinks.map((l) => `${l.label} ${l.url}`),
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
+  // Filtered & sorted case lists
+  const searchText = searchQuery.trim().toLowerCase();
+  const searching = searchText.length > 0;
+
+  const { filteredCases, treeCases } = useMemo(() => {
+    const inStatusBucket = (c: CaseRecord) =>
+      viewMode === 'trash' ? c.status === 'trashed' : c.status !== 'trashed';
+
+    const passesView = (c: CaseRecord) => {
+      if (!inStatusBucket(c)) return false;
+      if (viewMode === 'trash') return true;
+      if (viewMode === 'pending' && c.status !== 'pending') return false;
+      if (viewMode === 'priority' && (c.status !== 'pending' || c.priority !== 'high')) {
+        return false;
       }
-
+      if (viewMode === 'archived' && c.status !== 'archived') return false;
+      if (selectedTag && !c.tags.includes(selectedTag)) return false;
       return true;
-    });
+    };
 
-    list.sort((a, b) => {
-      if (viewMode === 'trash') {
-        return (
-          getTimestampMillis(b.deletedAt ?? b.updatedAt) -
-          getTimestampMillis(a.deletedAt ?? a.updatedAt)
-        );
-      }
-      if (sortMode === 'priorityFirst') {
-        if (a.priority !== b.priority) {
+    const matchesSearch = (c: CaseRecord) => {
+      const cTasks = tasksByCase[c.id] ?? [];
+      const cLinks = linksByCase[c.id] ?? [];
+      const haystack = [
+        c.caseCode,
+        c.title,
+        c.customerIssue ?? '',
+        contentToPlainText(c.content),
+        ...c.tags,
+        ...cTasks.map((t) => t.title),
+        ...cLinks.map((l) => `${l.label} ${l.url}`),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(searchText);
+    };
+
+    const sortList = (list: CaseRecord[]) =>
+      list.sort((a, b) => {
+        if (viewMode === 'trash') {
+          return (
+            getTimestampMillis(b.deletedAt ?? b.updatedAt) -
+            getTimestampMillis(a.deletedAt ?? a.updatedAt)
+          );
+        }
+        // Pinned cases (置頂) stay on top whatever the order.
+        if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+        if (sortMode === 'priorityFirst' && a.priority !== b.priority) {
           return a.priority === 'high' ? -1 : 1;
         }
-      }
-      if (sortMode === 'createdDesc') {
-        return getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt);
-      }
-      return getTimestampMillis(b.updatedAt) - getTimestampMillis(a.updatedAt);
-    });
+        if (sortMode === 'createdDesc') {
+          return getTimestampMillis(b.createdAt) - getTimestampMillis(a.createdAt);
+        }
+        if (sortMode === 'titleAsc' || sortMode === 'titleDesc') {
+          const dir = sortMode === 'titleDesc' ? -1 : 1;
+          const ta = a.title.trim();
+          const tb = b.title.trim();
+          // Cases without a subject go last in both directions.
+          if (!ta !== !tb) return ta ? -1 : 1;
+          return dir * (NAME_COLLATOR.compare(ta, tb) || NAME_COLLATOR.compare(a.caseCode, b.caseCode));
+        }
+        if (sortMode === 'codeAsc' || sortMode === 'codeDesc') {
+          // Case codes start with the filing date, so newest-first = descending.
+          const dir = sortMode === 'codeDesc' ? -1 : 1;
+          return dir * NAME_COLLATOR.compare(a.caseCode, b.caseCode);
+        }
+        return getTimestampMillis(b.updatedAt) - getTimestampMillis(a.updatedAt);
+      });
 
-    return list;
+    if (searching) {
+      // Search looks through every notebook (and every status except the trash,
+      // which is searched only from the trash view).
+      const hits = sortList(cases.filter((c) => inStatusBucket(c) && matchesSearch(c)));
+      return { filteredCases: hits, treeCases: hits };
+    }
+
+    const inView = sortList(cases.filter(passesView));
+    return {
+      treeCases: inView,
+      filteredCases:
+        selectedNotebookId === 'all' || viewMode === 'trash'
+          ? inView
+          : inView.filter((c) => c.notebookId === selectedNotebookId),
+    };
   }, [
     cases,
     viewMode,
     selectedNotebookId,
     selectedTag,
-    searchQuery,
+    searchText,
+    searching,
     sortMode,
     tasksByCase,
     linksByCase,
@@ -729,7 +868,81 @@ export default function App() {
     [cases, selectedCaseId]
   );
 
+  // Clicking a notebook or a status tab opens its first case (or shows "無案件").
+  const autoSelectFirstRef = useRef(false);
+  const handleSelectNotebook = useCallback((id: string | 'all') => {
+    setSelectedNotebookId(id);
+    autoSelectFirstRef.current = true;
+  }, []);
+  const handleSelectViewMode = useCallback((mode: ViewMode) => {
+    setViewMode(mode);
+    autoSelectFirstRef.current = true;
+  }, []);
+  // Opening a case from elsewhere (e.g. a related case): show the view that contains it.
+  const handleOpenCaseAnywhere = useCallback(
+    (caseId: string) => {
+      const target = cases.find((c) => c.id === caseId);
+      if (!target) return;
+      autoSelectFirstRef.current = false;
+      setSearchQuery('');
+      setSelectedTag(null);
+      setViewMode(target.status === 'trashed' ? 'trash' : 'all');
+      setSelectedNotebookId(target.notebookId);
+      setSelectedCaseId(caseId);
+      setMobileShowEditor(true);
+    },
+    [cases]
+  );
+  // Recently opened cases (most recent first), kept between sessions.
+  const [recentIds, setRecentIds] = useState<string[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('casenote_recent_v1') ?? '[]');
+      return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string').slice(0, RECENT_MAX) : [];
+    } catch {
+      return [];
+    }
+  });
   useEffect(() => {
+    if (!selectedCaseId) return;
+    setRecentIds((prev) =>
+      prev[0] === selectedCaseId ? prev : [selectedCaseId, ...prev.filter((id) => id !== selectedCaseId)].slice(0, RECENT_MAX)
+    );
+  }, [selectedCaseId]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('casenote_recent_v1', JSON.stringify(recentIds));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [recentIds]);
+  const recentCases = useMemo(() => {
+    const byId = new Map(cases.map((c) => [c.id, c]));
+    return recentIds
+      .map((id) => byId.get(id))
+      .filter((c): c is CaseRecord => !!c && c.status !== 'trashed');
+  }, [recentIds, cases]);
+
+  const handleTogglePin = useCallback(async (caseId: string, pinned: boolean) => {
+    const saved = await setCasePinned(caseId, pinned);
+    if (saved) setCases((prev) => prev.map((c) => (c.id === saved.id ? saved : c)));
+  }, []);
+
+  useEffect(() => {
+    if (!autoSelectFirstRef.current || searching) return;
+    autoSelectFirstRef.current = false;
+    setSelectedCaseId(filteredCases[0]?.id ?? null);
+  }, [filteredCases, searching]);
+
+  // Typing a search shows the matching cases only; a case opens when clicked.
+  useEffect(() => {
+    if (searchText) {
+      setSelectedCaseId(null);
+      setMobileShowEditor(false);
+    }
+  }, [searchText]);
+
+  useEffect(() => {
+    if (searching) return;
     const selectedVisible = selectedCaseId && filteredCases.some((c) => c.id === selectedCaseId);
     const selectedWasTrashedOutsideTrash =
       selectedCase?.status === 'trashed' && viewMode !== 'trash';
@@ -740,12 +953,17 @@ export default function App() {
     } else if (filteredCases.length === 0 && (selectedWasTrashedOutsideTrash || viewMode === 'trash')) {
       setSelectedCaseId(null);
     }
-  }, [filteredCases, selectedCaseId, selectedCase, cases, viewMode]);
+  }, [filteredCases, selectedCaseId, selectedCase, cases, viewMode, searching]);
 
   if (!workspaceReady) {
     return (
-      <div className="min-h-screen cn-bg flex items-center justify-center text-sm cn-text-muted">
-        正在載入案卷工作區...
+      <div id="boot-splash">
+        <div className="logo">案</div>
+        <div className="name">立案進度紀錄筆記</div>
+        <div className="hint">
+          <span className="spin" />
+          正在載入資料…
+        </div>
       </div>
     );
   }
@@ -836,6 +1054,30 @@ export default function App() {
       ? '全部記事本'
       : notebooks.find((n) => n.id === selectedNotebookId)?.name ?? '記事本';
 
+  const VIEW_NAMES: Record<ViewMode, string> = {
+    pending: '未處理',
+    priority: '重點處理',
+    archived: '已歸檔',
+    all: '全部',
+    trash: '回收桶',
+  };
+  const editorEmptyState: { title: string; description: string } | undefined = searching
+    ? filteredCases.length > 0
+      ? {
+          title: '請從左側搜尋結果點選案件',
+          description: `共找到 ${filteredCases.length} 筆包含「${searchQuery.trim()}」的案件。`,
+        }
+      : { title: '無符合的案件', description: `找不到包含「${searchQuery.trim()}」的案件。` }
+    : filteredCases.length === 0
+    ? {
+        title: selectedNotebookId === 'all' || viewMode === 'trash' ? '無案件' : `「${selectedNotebookName}」無案件`,
+        description:
+          viewMode === 'trash'
+            ? '回收桶目前是空的。'
+            : `目前在「${VIEW_NAMES[viewMode]}」中沒有案件，可以按右上角「新增案件」建立。`,
+      }
+    : undefined;
+
   return (
     <div className="h-screen flex flex-col cn-bg overflow-hidden">
       {/* Top Bar Contract: Brand — Search & Quick Status — Primary Actions */}
@@ -855,7 +1097,7 @@ export default function App() {
               <BookOpen className="w-4 h-4" />
             </span>
             <span className="text-base font-bold tracking-tight cn-text">
-              案卷筆記
+              立案進度紀錄筆記
             </span>
             <span
               className="text-[11px] font-mono tabular-nums cn-text-muted ml-0.5"
@@ -895,13 +1137,14 @@ export default function App() {
                 { id: 'pending', label: '未處理' },
                 { id: 'priority', label: '重點' },
                 { id: 'archived', label: '已歸檔' },
+                { id: 'all', label: '全部' },
                 { id: 'trash', label: counts.trash > 0 ? `回收桶 (${counts.trash})` : '回收桶' },
               ] as const
             ).map((tab) => (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setViewMode(tab.id)}
+                onClick={() => handleSelectViewMode(tab.id)}
                 className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   viewMode === tab.id
                     ? tab.id === 'trash'
@@ -966,15 +1209,15 @@ export default function App() {
                     sidebarHidden: false,
                   }))
                 }
-                title="左側兩欄上下堆疊，放大右側編輯區"
+                title="左側以樹狀顯示記事本與底下的案件"
                 className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   !layout.leftHidden && layout.leftMode === 'stacked'
                     ? 'cn-surface cn-text shadow-xs'
                     : 'cn-text-muted hover:cn-text'
                 }`}
               >
-                <LayoutPanelLeft className="w-3.5 h-3.5" />
-                上下
+                <ListTree className="w-3.5 h-3.5" />
+                樹狀
               </button>
             </div>
 
@@ -1063,100 +1306,72 @@ export default function App() {
                   : 'flex'
               } w-full lg:w-[var(--stack-w)] shrink-0 h-full flex-col min-w-0`}
             >
-              {/* Top Half: Sidebar (on desktop) + mobile drawer */}
-              <div
-                style={{ '--top-h': `${layout.topHeightPercent}%` } as CSSProperties}
-                className="lg:h-[var(--top-h)] shrink-0 overflow-hidden"
-              >
-                <Sidebar
-                  notebooks={notebooks}
-                  selectedNotebookId={selectedNotebookId}
-                  onSelectNotebook={setSelectedNotebookId}
-                  viewMode={viewMode}
-                  onSelectViewMode={setViewMode}
-                  selectedTag={selectedTag}
-                  onSelectTag={setSelectedTag}
-                  allTags={allTags}
-                  counts={counts}
-                  onNewNotebook={() => {
-                    setEditingNotebook(null);
-                    setNotebookModalOpen(true);
-                  }}
-                  onEditNotebook={(nb) => {
-                    setEditingNotebook(nb);
-                    setNotebookModalOpen(true);
-                  }}
-                  onDeleteNotebook={(nb) => setDeletingNotebook(nb)}
-                  mobileOpen={mobileSidebarOpen}
-                  onCloseMobile={() => setMobileSidebarOpen(false)}
-                />
-              </div>
-
-              <ResizeHandle
-                direction="vertical"
-                ariaLabel="調整上下窗格高度"
-                onDragDelta={(delta) => {
-                  const containerH = leftStackRef.current?.clientHeight || 640;
-                  const deltaPct = (delta / containerH) * 100;
-                  setLayout((prev) => ({
-                    ...prev,
-                    topHeightPercent: Math.max(22, Math.min(78, prev.topHeightPercent + deltaPct)),
-                  }));
-                }}
-              />
-
-              {/* Bottom Half: Case List */}
-              <div className="flex-1 min-h-0 overflow-hidden">
-                <CaseListPane
-                  cases={filteredCases}
-                  notebooks={notebooks}
-                  tasksByCase={tasksByCase}
-                  selectedCaseId={selectedCaseId}
-                  onSelectCase={(id) => {
+              {/* Tree: notebooks as branches, their cases as leaves */}
+              <CaseTreePane
+                notebooks={sortedNotebooks}
+                notebookSortMode={notebookSortMode}
+                onChangeNotebookSortMode={setNotebookSortMode}
+                caseSortMode={sortMode}
+                onChangeCaseSortMode={setSortMode}
+                recentCases={recentCases}
+                onOpenRecent={(id) => {
+                  if (treeCases.some((c) => c.id === id)) {
                     setSelectedCaseId(id);
                     setMobileShowEditor(true);
-                  }}
-                  sortMode={sortMode}
-                  onChangeSortMode={setSortMode}
-                  viewMode={viewMode}
-                  selectedNotebookName={selectedNotebookName}
-                  selectedTag={selectedTag}
-                  searchQuery={searchQuery}
-                  onCreateCase={() => void handleCreateNewCase()}
-                  totalCasesInWorkspace={counts.all}
-                  seeding={seeding}
-                  onSeedStarter={async () => {
-                    setSeeding(true);
-                    try {
-                      await seedStarterWorkspace();
-                      await reloadWorkspace();
-                    } finally {
-                      setSeeding(false);
-                    }
-                  }}
-                  onQuickTogglePriority={async (c) => {
-                    const next: CasePriority = c.priority === 'high' ? 'normal' : 'high';
-                    await toggleCasePriority(c.id, next);
-                    await reloadWorkspace();
-                  }}
-                  onQuickArchiveToggle={async (c) => {
-                    if (c.status === 'archived') {
-                      await reopenCase(c.id);
-                    } else {
-                      await archiveCase(c.id);
-                    }
-                    await reloadWorkspace();
-                  }}
-                  onQuickMoveNotebook={async (c, targetNbId) => {
-                    if (c.notebookId === targetNbId) return;
-                    await moveCaseToNotebook(c.id, targetNbId);
-                    await reloadWorkspace();
-                  }}
-                  onQuickDeleteCase={handleDeleteOrTrashCase}
-                  onQuickRestoreCase={(c) => void handleRestoreFromTrash(c.id)}
-                  onEmptyTrash={() => setEmptyTrashConfirmOpen(true)}
-                />
-              </div>
+                  } else {
+                    handleOpenCaseAnywhere(id);
+                  }
+                }}
+                onClearRecent={() => setRecentIds([])}
+                onTogglePin={handleTogglePin}
+                cases={treeCases}
+                selectedNotebookId={selectedNotebookId}
+                selectedCaseId={selectedCaseId}
+                viewMode={viewMode}
+                searchQuery={searchQuery}
+                selectedTag={selectedTag}
+                onClearTag={() => setSelectedTag(null)}
+                onSelectNotebook={handleSelectNotebook}
+                onSelectCase={(id) => {
+                  setSelectedCaseId(id);
+                  setMobileShowEditor(true);
+                }}
+                onNewNotebook={() => {
+                  setEditingNotebook(null);
+                  setNotebookModalOpen(true);
+                }}
+                onEditNotebook={(nb) => {
+                  setEditingNotebook(nb);
+                  setNotebookModalOpen(true);
+                }}
+                onDeleteNotebook={(nb) => setDeletingNotebook(nb)}
+              />
+              {/* Small screens: the menu button still opens the full navigation drawer */}
+              <Sidebar
+                drawerOnly
+                notebooks={sortedNotebooks}
+                notebookSortMode={notebookSortMode}
+                onChangeNotebookSortMode={setNotebookSortMode}
+                selectedNotebookId={selectedNotebookId}
+                onSelectNotebook={handleSelectNotebook}
+                viewMode={viewMode}
+                onSelectViewMode={handleSelectViewMode}
+                selectedTag={selectedTag}
+                onSelectTag={setSelectedTag}
+                allTags={allTags}
+                counts={counts}
+                onNewNotebook={() => {
+                  setEditingNotebook(null);
+                  setNotebookModalOpen(true);
+                }}
+                onEditNotebook={(nb) => {
+                  setEditingNotebook(nb);
+                  setNotebookModalOpen(true);
+                }}
+                onDeleteNotebook={(nb) => setDeletingNotebook(nb)}
+                mobileOpen={mobileSidebarOpen}
+                onCloseMobile={() => setMobileSidebarOpen(false)}
+              />
             </div>
 
             {!layout.leftHidden && (
@@ -1185,11 +1400,13 @@ export default function App() {
               }`}
             >
               <Sidebar
-                notebooks={notebooks}
+                notebooks={sortedNotebooks}
+                notebookSortMode={notebookSortMode}
+                onChangeNotebookSortMode={setNotebookSortMode}
                 selectedNotebookId={selectedNotebookId}
-                onSelectNotebook={setSelectedNotebookId}
+                onSelectNotebook={handleSelectNotebook}
                 viewMode={viewMode}
-                onSelectViewMode={setViewMode}
+                onSelectViewMode={handleSelectViewMode}
                 selectedTag={selectedTag}
                 onSelectTag={setSelectedTag}
                 allTags={allTags}
@@ -1311,16 +1528,34 @@ export default function App() {
         >
           <CaseEditorPane
             selectedCase={selectedCase}
+            emptyState={editorEmptyState}
             notebooks={notebooks}
             tasks={selectedCase ? tasksByCase[selectedCase.id] ?? [] : []}
-            links={selectedCase ? linksByCase[selectedCase.id] ?? [] : []}
-            mediaList={activeCaseMedia}
+            allCases={cases}
+            tasksByCase={tasksByCase}
+            onAddRelated={async (caseId, otherIds) => {
+              const saved = await addRelatedCases(caseId, otherIds);
+              if (saved) setCases((prev) => prev.map((c) => (c.id === saved.id ? saved : c)));
+            }}
+            onRemoveRelated={async (caseId, otherId) => {
+              const changed = await removeRelatedCase(caseId, otherId);
+              const byId = new Map(changed.map((c) => [c.id, c]));
+              setCases((prev) => prev.map((c) => byId.get(c.id) ?? c));
+            }}
+            onOpenCase={handleOpenCaseAnywhere}
+            onTogglePin={handleTogglePin}
+            highlightQuery={searchQuery}
             existingTags={allTags.map((t) => t.tag)}
-            autoSaveIntervalSec={preferences.autoSaveIntervalSec}
             onBackMobile={() => setMobileShowEditor(false)}
             onSaveCase={async (caseId, payload) => {
-              await updateCaseDetails(caseId, payload);
-              await reloadWorkspace();
+              // Real-time save: update just this case in memory instead of
+              // reloading the whole workspace on every pause in typing.
+              const saved = await updateCaseDetails(caseId, payload);
+              if (saved) {
+                setCases((prev) => prev.map((c) => (c.id === saved.id ? saved : c)));
+              } else {
+                await reloadWorkspace();
+              }
             }}
             onMoveNotebook={async (caseId, notebookId) => {
               await moveCaseToNotebook(caseId, notebookId);
@@ -1358,23 +1593,6 @@ export default function App() {
             onOpenMoveTaskModal={(task) => setMovingTask(task)}
             onDeleteTask={async (taskId) => {
               await deleteTask(taskId);
-              await reloadWorkspace();
-            }}
-            onAddLink={async (caseId, label, url) => {
-              await createCaseLink({ caseId, label, url });
-              await reloadWorkspace();
-            }}
-            onDeleteLink={async (linkId) => {
-              await deleteCaseLink(linkId);
-              await reloadWorkspace();
-            }}
-            onAddMedia={async (caseId, caption, src) => {
-              await createCaseMedia({ caseId, caption, src });
-              await reloadWorkspace();
-            }}
-            onOpenLightbox={(m) => setLightboxMedia(m)}
-            onDeleteMedia={async (mediaId) => {
-              await deleteCaseMedia(mediaId);
               await reloadWorkspace();
             }}
           />
@@ -1469,24 +1687,26 @@ export default function App() {
         onClose={() => setExportModalOpen(false)}
         selectedCase={selectedCase}
         filteredCases={filteredCases}
-        allCases={cases.filter((c) => c.status !== 'trashed')}
+        allCases={cases}
         notebooks={notebooks}
         tasksByCase={tasksByCase}
         linksByCase={linksByCase}
         mediaByCase={mediaByCase}
+        activeNotebookId={selectedNotebookId === 'all' ? null : selectedNotebookId}
       />
 
       <ImportModal
         open={importModalOpen}
         onClose={() => setImportModalOpen(false)}
         notebooks={notebooks}
+        existingCases={cases}
+        backsUpBeforeImport={desktopApi !== null}
         onConfirmImport={async (bundle, options) => {
-          const res = await importWorkspaceBundle(bundle, {
-            existingNotebooks: notebooks,
-            existingCases: cases,
-            fallbackNotebookId: options.fallbackNotebookId,
-            skipDuplicateCodes: options.skipDuplicateCodes,
-          });
+          if (desktopApi) {
+            // Safety copy first; if it fails, nothing is imported.
+            await desktopApi.backup.create('pre-import');
+          }
+          const res = await importWorkspaceBundle(bundle, options);
           await reloadWorkspace();
           return res;
         }}
@@ -1514,25 +1734,10 @@ export default function App() {
         onRestoreBackupJson={async (jsonText) => {
           const bundle = parseImportFile('snapshot.json', jsonText);
           await importWorkspaceBundle(bundle, {
-            existingNotebooks: notebooks,
-            existingCases: cases,
+            target: { mode: 'original' },
             fallbackNotebookId: notebooks[0]?.id ?? null,
-            skipDuplicateCodes: true,
+            duplicateStrategy: 'skip',
           });
-          await reloadWorkspace();
-        }}
-      />
-
-      <ImageLightboxModal
-        media={lightboxMedia}
-        onClose={() => setLightboxMedia(null)}
-        onUpdateCaption={async (mediaId, caption) => {
-          await updateCaseMediaCaption(mediaId, caption);
-          setLightboxMedia((prev) => (prev ? { ...prev, caption } : null));
-          await reloadWorkspace();
-        }}
-        onDelete={async (mediaId) => {
-          await deleteCaseMedia(mediaId);
           await reloadWorkspace();
         }}
       />
@@ -1541,7 +1746,7 @@ export default function App() {
       {recoveryNotice && (
         <div className="fixed bottom-5 left-5 z-50 flex items-center gap-3 px-4 py-2.5 cn-surface border border-emerald-400/60 dark:border-emerald-700/60 rounded-xl shadow-lg text-xs cn-text">
           <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-          <span className="max-w-[360px] leading-relaxed">{recoveryNotice}</span>
+          <span className="max-w-[420px] leading-relaxed whitespace-pre-line">{recoveryNotice}</span>
           <button
             type="button"
             onClick={() => setRecoveryNotice(null)}

@@ -12,10 +12,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { Notebook, NotebookColor, ViewMode } from '../types';
+import { NOTEBOOK_SORT_LABEL, type Notebook, type NotebookColor, type NotebookSortMode, type ViewMode } from '../types';
 
 interface SidebarProps {
   notebooks: Notebook[];
+  notebookSortMode?: NotebookSortMode;
+  onChangeNotebookSortMode?: (mode: NotebookSortMode) => void;
   selectedNotebookId: string | 'all';
   onSelectNotebook: (id: string | 'all') => void;
   viewMode: ViewMode;
@@ -37,6 +39,8 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onCollapseDesktop?: () => void;
+  /** Render only the small-screen drawer, not the desktop rail. */
+  drawerOnly?: boolean;
 }
 
 const COLOR_DOT_CLASS: Record<NotebookColor, string> = {
@@ -49,6 +53,8 @@ const COLOR_DOT_CLASS: Record<NotebookColor, string> = {
 
 export function Sidebar({
   notebooks,
+  notebookSortMode,
+  onChangeNotebookSortMode,
   selectedNotebookId,
   onSelectNotebook,
   viewMode,
@@ -63,6 +69,7 @@ export function Sidebar({
   mobileOpen,
   onCloseMobile,
   onCollapseDesktop,
+  drawerOnly = false,
 }: SidebarProps) {
   const navViews: {
     id: ViewMode;
@@ -175,6 +182,21 @@ export function Sidebar({
         <div>
           <div className="flex items-center justify-between px-2 mb-2">
             <span className="text-xs font-semibold cn-text-muted tracking-wide">記事本</span>
+            {notebookSortMode && onChangeNotebookSortMode && (
+              <select
+                value={notebookSortMode}
+                onChange={(e) => onChangeNotebookSortMode(e.target.value as NotebookSortMode)}
+                className="ml-auto mr-1 text-[11px] cn-text-secondary cn-surface border cn-border rounded px-1 py-0.5 focus:outline-none cursor-pointer"
+                title="記事本排序"
+                aria-label="記事本排序"
+              >
+                {(Object.keys(NOTEBOOK_SORT_LABEL) as NotebookSortMode[]).map((m) => (
+                  <option key={m} value={m}>
+                    {NOTEBOOK_SORT_LABEL[m]}
+                  </option>
+                ))}
+              </select>
+            )}
             <button
               type="button"
               onClick={onNewNotebook}
@@ -332,7 +354,9 @@ export function Sidebar({
   return (
     <>
       {/* Desktop rail (sized by parent container) */}
-      <aside className="hidden lg:block w-full h-full overflow-hidden">{content}</aside>
+      {!drawerOnly && (
+        <aside className="hidden lg:block w-full h-full overflow-hidden">{content}</aside>
+      )}
 
       {/* Mobile drawer */}
       {mobileOpen && (

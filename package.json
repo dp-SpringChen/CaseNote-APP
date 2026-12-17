@@ -1,21 +1,40 @@
 {
-  "name": "casenote-portable",
+  "name": "casenote",
   "private": true,
-  "version": "1.2.0",
+  "version": "2.6.0",
   "type": "module",
   "scripts": {
+    "postinstall": "node node_modules/electron/install.js",
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
+    "build:electron": "node scripts/build-electron.mjs",
+    "desktop": "npm run build && npm run build:electron && electron .",
+    "dist": "npm run build && npm run build:electron && electron-builder --win dir --x64 && node scripts/package-folder.mjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },
-  "dependencies": {
+  "devDependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@tiptap/core": "^3.35.2",
+    "@tiptap/extension-code-block": "^3.35.2",
+    "@tiptap/extension-image": "^3.35.2",
+    "@tiptap/extension-table": "^3.35.2",
+    "@tiptap/extensions": "^3.35.2",
+    "@tiptap/pm": "^3.35.2",
+    "@tiptap/react": "^3.35.2",
+    "@tiptap/starter-kit": "^3.35.2",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.1",
+    "autoprefixer": "^10.4.21",
     "dotenv": "^17.2.3",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.0",
     "eslint": "^10.17.0",
     "express": "^4.21.2",
     "firebase": "^13.5.1",
@@ -23,17 +42,41 @@
     "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "vite": "^8.3.0"
-  },
-  "devDependencies": {
-    "@types/node": "^22.14.0",
-    "@types/react": "^19.3.0",
-    "@types/react-dom": "^19.3.0",
-    "autoprefixer": "^10.4.21",
-    "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "vite": "^8.3.0"
+  },
+  "productName": "CaseNote",
+  "description": "立案進度紀錄筆記（免安裝桌面版）",
+  "main": "build/electron/main.cjs",
+  "build": {
+    "appId": "com.casenote.portable",
+    "productName": "立案進度紀錄筆記",
+    "executableName": "立案進度紀錄筆記",
+    "copyright": "立案進度紀錄筆記",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/index.html",
+      "build/electron/**",
+      "package.json"
+    ],
+    "asar": true,
+    "electronLanguages": [
+      "zh-TW",
+      "en-US"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    }
   }
 }

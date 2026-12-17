@@ -8,10 +8,11 @@ import {
   type Notebook,
   type NotebookColor,
 } from '../types';
-import type { ParsedImportBundle } from '../utils/importCases';
-
-const DB_NAME = 'casenote_local_workspace_v1';
-const DB_VERSION = 1;
+import type { BatchOp, StoreName, StoredRecord } from '../desktop/desktopApi';
+import type { ImportedCaseSpec, ParsedImportBundle } from '../utils/importCases';
+import { attachmentsToHtml, contentToHtml } from '../utils/richContent';
+import { getTimestampMillis } from '../utils/exportCases';
+import { storage } from './storageBackend';
 
 const STORES = {
   notebooks: 'notebooks',
@@ -19,9 +20,7 @@ const STORES = {
   tasks: 'tasks',
   caseLinks: 'caseLinks',
   caseMedia: 'caseMedia',
-} as const;
-
-type StoreName = (typeof STORES)[keyof typeof STORES];
+} as const satisfies Record<string, StoreName>;
 
 export interface WorkspaceSnapshot {
   notebooks: Notebook[];
@@ -42,73 +41,92 @@ function clampStr(val: string, max: number): string {
   return val.trim().slice(0, max);
 }
 
-function openWorkspaceDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
-    req.onupgradeneeded = () => {
-      const db = req.result;
-      if (!db.objectStoreNames.contains(STORES.notebooks)) {
-        db.createObjectStore(STORES.notebooks, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORES.cases)) {
-        db.createObjectStore(STORES.cases, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORES.tasks)) {
-        db.createObjectStore(STORES.tasks, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORES.caseLinks)) {
-        db.createObjectStore(STORES.caseLinks, { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains(STORES.caseMedia)) {
-        db.createObjectStore(STORES.caseMedia, { keyPath: 'id' });
-      }
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+/* -------------------------------------------------------------------------- */
+/* Storage primitives                                                         */
+/* -------------------------------------------------------------------------- */
+function put(store: StoreName, record: object): BatchOp {
+  return { type: 'put', store, record: record as StoredRecord };
 }
 
-async function getAllFromStore<T>(db: IDBDatabase, storeName: StoreName): Promise<T[]> {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readonly');
-    const req = tx.objectStore(storeName).getAll();
-    req.onsuccess = () => resolve((req.result as T[]) ?? []);
-    req.onerror = () => reject(req.error);
-  });
+function del(store: StoreName, id: string): BatchOp {
+  return { type: 'delete', store, id };
 }
 
-async function putRecord<T>(storeName: StoreName, record: T): Promise<void> {
-  const db = await openWorkspaceDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(record);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+async function putRecord(store: StoreName, record: object): Promise<void> {
+  await storage.batch([put(store, record)]);
 }
 
-async function getRecord<T>(storeName: StoreName, id: string): Promise<T | undefined> {
-  const db = await openWorkspaceDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readonly');
-    const req = tx.objectStore(storeName).get(id);
-    req.onsuccess = () => resolve(req.result as T | undefined);
-    req.onerror = () => reject(req.error);
-  });
+async function getRecord<T>(store: StoreName, id: string): Promise<T | undefined> {
+  const rec = await storage.get(store, id);
+  return (rec ?? undefined) as T | undefined;
 }
 
 export async function loadWorkspaceSnapshot(): Promise<WorkspaceSnapshot> {
-  const db = await openWorkspaceDb();
-  const [notebooks, cases, tasks, links, media] = await Promise.all([
-    getAllFromStore<Notebook>(db, STORES.notebooks),
-    getAllFromStore<CaseRecord>(db, STORES.cases),
-    getAllFromStore<CaseTask>(db, STORES.tasks),
-    getAllFromStore<CaseLink>(db, STORES.caseLinks),
-    getAllFromStore<CaseMedia>(db, STORES.caseMedia),
-  ]);
-
+  const raw = await storage.loadAll();
+  const notebooks = raw.notebooks as unknown as Notebook[];
   notebooks.sort((a, b) => a.sortOrder - b.sortOrder);
-  return { notebooks, cases, tasks, links, media };
+  return {
+    notebooks,
+    cases: raw.cases as unknown as CaseRecord[],
+    tasks: raw.tasks as unknown as CaseTask[],
+    links: raw.caseLinks as unknown as CaseLink[],
+    media: raw.caseMedia as unknown as CaseMedia[],
+  };
+}
+
+/**
+ * Before v2.3 links and images were kept in separate lists under the content.
+ * They are now part of the content itself: append any that remain to their
+ * case's content and remove the separate records, all in one transaction.
+ * Returns the snapshot as it is afterwards.
+ */
+export async function migrateAttachmentsIntoContent(
+  snap: WorkspaceSnapshot
+): Promise<WorkspaceSnapshot> {
+  if (snap.links.length === 0 && snap.media.length === 0) return snap;
+  const byTime = (a: CaseLink | CaseMedia, b: CaseLink | CaseMedia) =>
+    getTimestampMillis(a.createdAt) - getTimestampMillis(b.createdAt);
+  const caseById = new Map(snap.cases.map((c) => [c.id, c]));
+  const ops: BatchOp[] = [];
+  const now = Date.now();
+  const touched = new Map<string, CaseRecord>();
+  const caseIds = new Set([...snap.links.map((l) => l.caseId), ...snap.media.map((m) => m.caseId)]);
+  for (const caseId of caseIds) {
+    const c = caseById.get(caseId);
+    if (!c) continue; // orphans are simply removed below
+    const links = snap.links.filter((l) => l.caseId === caseId).sort(byTime);
+    const images = snap.media.filter((m) => m.caseId === caseId).sort(byTime);
+    const next: CaseRecord = {
+      ...c,
+      content:
+        contentToHtml(c.content) +
+        attachmentsToHtml(
+          links.map((l) => ({ label: l.label, url: l.url })),
+          images.map((m) => ({ caption: m.caption, src: m.src }))
+        ),
+      updatedAt: now,
+    };
+    touched.set(caseId, next);
+    ops.push(put(STORES.cases, next));
+  }
+  for (const l of snap.links) ops.push(del(STORES.caseLinks, l.id));
+  for (const m of snap.media) ops.push(del(STORES.caseMedia, m.id));
+  await storage.batch(ops);
+  return {
+    ...snap,
+    cases: snap.cases.map((c) => touched.get(c.id) ?? c),
+    links: [],
+    media: [],
+  };
+}
+
+/** Delete ops for every task / link / image that belongs to one of `caseIds`. */
+function childDeleteOps(snap: WorkspaceSnapshot, caseIds: Set<string>): BatchOp[] {
+  const ops: BatchOp[] = [];
+  for (const t of snap.tasks) if (caseIds.has(t.caseId)) ops.push(del(STORES.tasks, t.id));
+  for (const l of snap.links) if (caseIds.has(l.caseId)) ops.push(del(STORES.caseLinks, l.id));
+  for (const m of snap.media) if (caseIds.has(m.caseId)) ops.push(del(STORES.caseMedia, m.id));
+  return ops;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -154,64 +172,35 @@ export async function deleteNotebookAndHandleCases(
   notebookId: string,
   targetNotebookId: string | null
 ): Promise<void> {
-  const db = await openWorkspaceDb();
-  const [allCases, allTasks, allLinks, allMedia] = await Promise.all([
-    getAllFromStore<CaseRecord>(db, STORES.cases),
-    getAllFromStore<CaseTask>(db, STORES.tasks),
-    getAllFromStore<CaseLink>(db, STORES.caseLinks),
-    getAllFromStore<CaseMedia>(db, STORES.caseMedia),
-  ]);
-
-  const affectedCases = allCases.filter((c) => c.notebookId === notebookId);
+  const snap = await loadWorkspaceSnapshot();
+  const affectedCases = snap.cases.filter((c) => c.notebookId === notebookId);
   const now = Date.now();
+  const ops: BatchOp[] = [];
+  const deletedCaseIds = new Set<string>();
 
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(
-      [STORES.notebooks, STORES.cases, STORES.tasks, STORES.caseLinks, STORES.caseMedia],
-      'readwrite'
-    );
-    const nbStore = tx.objectStore(STORES.notebooks);
-    const caseStore = tx.objectStore(STORES.cases);
-    const taskStore = tx.objectStore(STORES.tasks);
-    const linkStore = tx.objectStore(STORES.caseLinks);
-    const mediaStore = tx.objectStore(STORES.caseMedia);
-
-    const deletedCaseIds = new Set<string>();
-    for (const c of affectedCases) {
-      if (targetNotebookId === '__trash__') {
-        if (c.status !== 'trashed') {
-          caseStore.put({
+  for (const c of affectedCases) {
+    if (targetNotebookId === '__trash__') {
+      if (c.status !== 'trashed') {
+        ops.push(
+          put(STORES.cases, {
             ...c,
             status: 'trashed',
             previousStatus: c.status === 'archived' ? 'archived' : 'pending',
             deletedAt: now,
             updatedAt: now,
-          });
-        }
-      } else if (targetNotebookId) {
-        caseStore.put({ ...c, notebookId: targetNotebookId, updatedAt: now });
-      } else {
-        deletedCaseIds.add(c.id);
-        caseStore.delete(c.id);
+          })
+        );
       }
+    } else if (targetNotebookId) {
+      ops.push(put(STORES.cases, { ...c, notebookId: targetNotebookId, updatedAt: now }));
+    } else {
+      deletedCaseIds.add(c.id);
+      ops.push(del(STORES.cases, c.id));
     }
-
-    if (deletedCaseIds.size > 0) {
-      for (const t of allTasks) {
-        if (deletedCaseIds.has(t.caseId)) taskStore.delete(t.id);
-      }
-      for (const l of allLinks) {
-        if (deletedCaseIds.has(l.caseId)) linkStore.delete(l.id);
-      }
-      for (const m of allMedia) {
-        if (deletedCaseIds.has(m.caseId)) mediaStore.delete(m.id);
-      }
-    }
-
-    nbStore.delete(notebookId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  }
+  ops.push(...childDeleteOps(snap, deletedCaseIds));
+  ops.push(del(STORES.notebooks, notebookId));
+  await storage.batch(ops);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -259,10 +248,10 @@ export async function updateCaseDetails(
     tags: string[];
     priority: CasePriority;
   }
-): Promise<void> {
+): Promise<CaseRecord | null> {
   const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
-  if (!existing) return;
-  await putRecord(STORES.cases, {
+  if (!existing) return null;
+  const next: CaseRecord = {
     ...existing,
     title: clampStr(input.title, SCHEMA_LIMITS.CASE_TITLE_MAX),
     customerIssue: input.customerIssue.slice(0, SCHEMA_LIMITS.CUSTOMER_ISSUE_MAX),
@@ -274,163 +263,108 @@ export async function updateCaseDetails(
       .slice(0, SCHEMA_LIMITS.CASE_TAGS_MAX),
     priority: input.priority,
     updatedAt: Date.now(),
-  });
+  };
+  await putRecord(STORES.cases, next);
+  return next;
+}
+
+async function patchCase(caseId: string, patch: (c: CaseRecord) => CaseRecord | null) {
+  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
+  if (!existing) return;
+  const next = patch(existing);
+  if (next) await putRecord(STORES.cases, next);
 }
 
 export async function moveCaseToNotebook(caseId: string, notebookId: string): Promise<void> {
-  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
-  if (!existing) return;
-  await putRecord(STORES.cases, {
-    ...existing,
-    notebookId,
-    updatedAt: Date.now(),
-  });
+  await patchCase(caseId, (c) => ({ ...c, notebookId, updatedAt: Date.now() }));
 }
 
 export async function toggleCasePriority(caseId: string, priority: CasePriority): Promise<void> {
-  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
-  if (!existing) return;
-  await putRecord(STORES.cases, {
-    ...existing,
-    priority,
-    updatedAt: Date.now(),
-  });
+  await patchCase(caseId, (c) => ({ ...c, priority, updatedAt: Date.now() }));
 }
 
 export async function archiveCase(caseId: string): Promise<void> {
-  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
-  if (!existing) return;
   const now = Date.now();
-  await putRecord(STORES.cases, {
-    ...existing,
-    status: 'archived',
-    archivedAt: now,
-    updatedAt: now,
-  });
+  await patchCase(caseId, (c) => ({ ...c, status: 'archived', archivedAt: now, updatedAt: now }));
 }
 
 export async function reopenCase(caseId: string): Promise<void> {
-  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
-  if (!existing) return;
-  await putRecord(STORES.cases, {
-    ...existing,
+  await patchCase(caseId, (c) => ({
+    ...c,
     status: 'pending',
     archivedAt: null,
     updatedAt: Date.now(),
-  });
+  }));
 }
 
 export async function moveCaseToTrash(caseId: string): Promise<void> {
-  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
-  if (!existing || existing.status === 'trashed') return;
   const now = Date.now();
-  await putRecord(STORES.cases, {
-    ...existing,
-    status: 'trashed',
-    previousStatus: existing.status === 'archived' ? 'archived' : 'pending',
-    deletedAt: now,
-    updatedAt: now,
-  });
+  await patchCase(caseId, (c) =>
+    c.status === 'trashed'
+      ? null
+      : {
+          ...c,
+          status: 'trashed',
+          previousStatus: c.status === 'archived' ? 'archived' : 'pending',
+          deletedAt: now,
+          updatedAt: now,
+        }
+  );
 }
 
 export async function restoreCaseFromTrash(caseId: string): Promise<void> {
-  const db = await openWorkspaceDb();
-  const [existing, allNotebooks] = await Promise.all([
-    getRecord<CaseRecord>(STORES.cases, caseId),
-    getAllFromStore<Notebook>(db, STORES.notebooks),
-  ]);
+  const snap = await loadWorkspaceSnapshot();
+  const existing = snap.cases.find((c) => c.id === caseId);
   if (!existing || existing.status !== 'trashed') return;
 
+  const ops: BatchOp[] = [];
   let targetNotebookId = existing.notebookId;
-  const nbExists = allNotebooks.some((n) => n.id === targetNotebookId);
-  if (!nbExists) {
-    if (allNotebooks.length > 0) {
-      allNotebooks.sort((a, b) => a.sortOrder - b.sortOrder);
-      targetNotebookId = allNotebooks[0].id;
+  if (!snap.notebooks.some((n) => n.id === targetNotebookId)) {
+    if (snap.notebooks.length > 0) {
+      targetNotebookId = snap.notebooks[0].id;
     } else {
-      const fallbackNb = await createNotebook({
+      const now = Date.now();
+      const fallbackNb: Notebook = {
+        id: genId('nb'),
+        ownerId: 'local',
         name: '預設記事本',
         description: '還原案件時自動建立的記事本',
         color: 'cobalt',
         sortOrder: 1,
-      });
+        createdAt: now,
+        updatedAt: now,
+      };
+      ops.push(put(STORES.notebooks, fallbackNb));
       targetNotebookId = fallbackNb.id;
     }
   }
 
-  const restoredStatus = existing.previousStatus === 'archived' ? 'archived' : 'pending';
-  await putRecord(STORES.cases, {
-    ...existing,
-    notebookId: targetNotebookId,
-    status: restoredStatus,
-    deletedAt: null,
-    previousStatus: undefined,
-    updatedAt: Date.now(),
-  });
+  ops.push(
+    put(STORES.cases, {
+      ...existing,
+      notebookId: targetNotebookId,
+      status: existing.previousStatus === 'archived' ? 'archived' : 'pending',
+      deletedAt: null,
+      previousStatus: undefined,
+      updatedAt: Date.now(),
+    })
+  );
+  await storage.batch(ops);
 }
 
 export async function emptyTrashCascade(): Promise<number> {
-  const db = await openWorkspaceDb();
-  const [allCases, allTasks, allLinks, allMedia] = await Promise.all([
-    getAllFromStore<CaseRecord>(db, STORES.cases),
-    getAllFromStore<CaseTask>(db, STORES.tasks),
-    getAllFromStore<CaseLink>(db, STORES.caseLinks),
-    getAllFromStore<CaseMedia>(db, STORES.caseMedia),
-  ]);
-
-  const trashedIds = new Set(allCases.filter((c) => c.status === 'trashed').map((c) => c.id));
+  const snap = await loadWorkspaceSnapshot();
+  const trashedIds = new Set(snap.cases.filter((c) => c.status === 'trashed').map((c) => c.id));
   if (trashedIds.size === 0) return 0;
-
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(
-      [STORES.cases, STORES.tasks, STORES.caseLinks, STORES.caseMedia],
-      'readwrite'
-    );
-    for (const id of trashedIds) {
-      tx.objectStore(STORES.cases).delete(id);
-    }
-    for (const t of allTasks) {
-      if (trashedIds.has(t.caseId)) tx.objectStore(STORES.tasks).delete(t.id);
-    }
-    for (const l of allLinks) {
-      if (trashedIds.has(l.caseId)) tx.objectStore(STORES.caseLinks).delete(l.id);
-    }
-    for (const m of allMedia) {
-      if (trashedIds.has(m.caseId)) tx.objectStore(STORES.caseMedia).delete(m.id);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-
+  const ops: BatchOp[] = Array.from(trashedIds, (id) => del(STORES.cases, id));
+  ops.push(...childDeleteOps(snap, trashedIds));
+  await storage.batch(ops);
   return trashedIds.size;
 }
 
 export async function deleteCaseCascade(caseId: string): Promise<void> {
-  const db = await openWorkspaceDb();
-  const [allTasks, allLinks, allMedia] = await Promise.all([
-    getAllFromStore<CaseTask>(db, STORES.tasks),
-    getAllFromStore<CaseLink>(db, STORES.caseLinks),
-    getAllFromStore<CaseMedia>(db, STORES.caseMedia),
-  ]);
-
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(
-      [STORES.cases, STORES.tasks, STORES.caseLinks, STORES.caseMedia],
-      'readwrite'
-    );
-    tx.objectStore(STORES.cases).delete(caseId);
-    for (const t of allTasks) {
-      if (t.caseId === caseId) tx.objectStore(STORES.tasks).delete(t.id);
-    }
-    for (const l of allLinks) {
-      if (l.caseId === caseId) tx.objectStore(STORES.caseLinks).delete(l.id);
-    }
-    for (const m of allMedia) {
-      if (m.caseId === caseId) tx.objectStore(STORES.caseMedia).delete(m.id);
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  const snap = await loadWorkspaceSnapshot();
+  await storage.batch([del(STORES.cases, caseId), ...childDeleteOps(snap, new Set([caseId]))]);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -469,11 +403,7 @@ export async function updateTaskTitle(taskId: string, title: string): Promise<vo
 export async function toggleTaskCompleted(taskId: string, completed: boolean): Promise<void> {
   const existing = await getRecord<CaseTask>(STORES.tasks, taskId);
   if (!existing) return;
-  await putRecord(STORES.tasks, {
-    ...existing,
-    completed,
-    updatedAt: Date.now(),
-  });
+  await putRecord(STORES.tasks, { ...existing, completed, updatedAt: Date.now() });
 }
 
 export async function swapTaskOrder(
@@ -486,14 +416,10 @@ export async function swapTaskOrder(
   ]);
   if (!recA || !recB) return;
   const now = Date.now();
-  const db = await openWorkspaceDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORES.tasks, 'readwrite');
-    tx.objectStore(STORES.tasks).put({ ...recA, sortOrder: taskB.sortOrder, updatedAt: now });
-    tx.objectStore(STORES.tasks).put({ ...recB, sortOrder: taskA.sortOrder, updatedAt: now });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await storage.batch([
+    put(STORES.tasks, { ...recA, sortOrder: taskB.sortOrder, updatedAt: now }),
+    put(STORES.tasks, { ...recB, sortOrder: taskA.sortOrder, updatedAt: now }),
+  ]);
 }
 
 export async function moveTaskToCase(
@@ -512,13 +438,7 @@ export async function moveTaskToCase(
 }
 
 export async function deleteTask(taskId: string): Promise<void> {
-  const db = await openWorkspaceDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORES.tasks, 'readwrite');
-    tx.objectStore(STORES.tasks).delete(taskId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await storage.batch([del(STORES.tasks, taskId)]);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -548,13 +468,7 @@ export async function createCaseLink(input: {
 }
 
 export async function deleteCaseLink(linkId: string): Promise<void> {
-  const db = await openWorkspaceDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORES.caseLinks, 'readwrite');
-    tx.objectStore(STORES.caseLinks).delete(linkId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await storage.batch([del(STORES.caseLinks, linkId)]);
 }
 
 export async function createCaseMedia(input: {
@@ -587,13 +501,7 @@ export async function updateCaseMediaCaption(mediaId: string, caption: string): 
 }
 
 export async function deleteCaseMedia(mediaId: string): Promise<void> {
-  const db = await openWorkspaceDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORES.caseMedia, 'readwrite');
-    tx.objectStore(STORES.caseMedia).delete(mediaId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await storage.batch([del(STORES.caseMedia, mediaId)]);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -701,99 +609,143 @@ export async function seedStarterWorkspace(): Promise<void> {
     updatedAt: now,
   };
 
-  const db = await openWorkspaceDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction([STORES.notebooks, STORES.cases, STORES.tasks], 'readwrite');
-    tx.objectStore(STORES.notebooks).put(nb1);
-    tx.objectStore(STORES.notebooks).put(nb2);
-    tx.objectStore(STORES.cases).put(c1);
-    tx.objectStore(STORES.cases).put(c2);
-    tx.objectStore(STORES.cases).put(c3);
-    tx.objectStore(STORES.tasks).put(t1);
-    tx.objectStore(STORES.tasks).put(t2);
-    tx.objectStore(STORES.tasks).put(t3);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  await storage.batch([
+    put(STORES.notebooks, nb1),
+    put(STORES.notebooks, nb2),
+    put(STORES.cases, c1),
+    put(STORES.cases, c2),
+    put(STORES.cases, c3),
+    put(STORES.tasks, t1),
+    put(STORES.tasks, t2),
+    put(STORES.tasks, t3),
+  ]);
 }
 
+export type DuplicateStrategy = 'skip' | 'overwrite' | 'copy';
+
+export interface ImportOptions {
+  /** 'original': keep each case in a notebook with its original name (created if missing). */
+  target: { mode: 'original' } | { mode: 'notebook'; notebookId: string };
+  /** Notebook for cases whose file does not name one (CSV / Markdown). */
+  fallbackNotebookId: string | null;
+  duplicateStrategy: DuplicateStrategy;
+}
+
+export interface ImportResult {
+  importedCases: number;
+  overwrittenCases: number;
+  skippedCases: number;
+  createdNotebooks: number;
+}
+
+/** Existing case that an imported case collides with: same id, else same case code. */
+export function findDuplicateCase(
+  spec: Pick<ImportedCaseSpec, 'sourceId' | 'caseCode'>,
+  existingCases: CaseRecord[]
+): CaseRecord | undefined {
+  if (spec.sourceId) {
+    const byId = existingCases.find((c) => c.id === spec.sourceId);
+    if (byId) return byId;
+  }
+  const code = spec.caseCode.trim().toLowerCase();
+  if (!code) return undefined;
+  return existingCases.find((c) => c.caseCode.trim().toLowerCase() === code);
+}
+
+/**
+ * Writes the cases of `bundle` (already filtered to what the user selected)
+ * into the workspace in a single transaction.
+ */
 export async function importWorkspaceBundle(
   bundle: ParsedImportBundle,
-  options: {
-    existingNotebooks: Notebook[];
-    existingCases: CaseRecord[];
-    fallbackNotebookId: string | null;
-    skipDuplicateCodes: boolean;
-  }
-): Promise<{ importedCases: number; skippedCases: number; createdNotebooks: number }> {
-  const nbNameToId = new Map<string, string>();
-  for (const nb of options.existingNotebooks) {
-    nbNameToId.set(nb.name.trim(), nb.id);
-  }
-
-  const existingCodes = new Set(
-    options.existingCases.map((c) => c.caseCode.trim().toLowerCase())
-  );
-
-  const neededNbNames = new Set<string>();
-  for (const spec of bundle.notebooks) {
-    if (!nbNameToId.has(spec.name.trim())) {
-      neededNbNames.add(spec.name.trim());
-    }
-  }
-  for (const c of bundle.cases) {
-    const nbName = c.notebookName.trim();
-    if (nbName && !nbNameToId.has(nbName)) {
-      neededNbNames.add(nbName);
-    }
-  }
-  if (neededNbNames.size === 0 && !options.fallbackNotebookId) {
-    neededNbNames.add('預設記事本');
-  }
-
+  options: ImportOptions
+): Promise<ImportResult> {
+  const snap = await loadWorkspaceSnapshot();
   const now = Date.now();
+  const ops: BatchOp[] = [];
+
+  const usedCaseIds = new Set(snap.cases.map((c) => c.id));
+  const nbNameToId = new Map<string, string>();
+  for (const nb of snap.notebooks) {
+    if (!nbNameToId.has(nb.name.trim())) nbNameToId.set(nb.name.trim(), nb.id);
+  }
+  let nextNbSort = snap.notebooks.reduce((m, n) => Math.max(m, n.sortOrder), 0) + 1;
   let createdNotebooks = 0;
-  let nextNbSort =
-    options.existingNotebooks.reduce((m, n) => Math.max(m, n.sortOrder), 0) + 1;
-  let defaultNbId = options.fallbackNotebookId ?? options.existingNotebooks[0]?.id ?? '';
   const nbSpecsByName = new Map(bundle.notebooks.map((n) => [n.name.trim(), n]));
 
-  const newNotebooks: Notebook[] = [];
-  for (const name of neededNbNames) {
+  const ensureNotebook = (rawName: string): string => {
+    const name = clampStr(rawName, SCHEMA_LIMITS.NOTEBOOK_NAME_MAX) || '匯入記事本';
+    const found = nbNameToId.get(name);
+    if (found) return found;
     const spec = nbSpecsByName.get(name);
-    const id = genId('nb');
-    newNotebooks.push({
-      id,
+    const nb: Notebook = {
+      id: genId('nb'),
       ownerId: 'local',
-      name: clampStr(name, SCHEMA_LIMITS.NOTEBOOK_NAME_MAX) || '匯入記事本',
+      name,
       description: clampStr(spec?.description ?? '', SCHEMA_LIMITS.NOTEBOOK_DESC_MAX),
       color: spec?.color ?? 'cobalt',
       sortOrder: nextNbSort,
-      createdAt: now,
+      createdAt: spec?.createdAt ?? now,
       updatedAt: now,
-    });
+    };
     nextNbSort += 1;
-    nbNameToId.set(name, id);
-    if (!defaultNbId) defaultNbId = id;
+    nbNameToId.set(name, nb.id);
     createdNotebooks += 1;
+    ops.push(put(STORES.notebooks, nb));
+    return nb.id;
+  };
+
+  let defaultNbId: string | null =
+    options.target.mode === 'notebook'
+      ? options.target.notebookId
+      : options.fallbackNotebookId ?? snap.notebooks[0]?.id ?? null;
+
+  if (options.target.mode === 'original') {
+    // Notebooks chosen in the file are created even when empty.
+    for (const spec of bundle.notebooks) ensureNotebook(spec.name);
   }
 
-  const newCases: CaseRecord[] = [];
-  const newTasks: CaseTask[] = [];
-  const newLinks: CaseLink[] = [];
-  const newMedia: CaseMedia[] = [];
+  let importedCases = 0;
+  let overwrittenCases = 0;
   let skippedCases = 0;
+  const handledExisting = new Set<string>();
+  // Related-case links in the file refer to the file's ids: map them afterwards.
+  const sourceToCaseId = new Map<string, string>();
+  const importedRecords: { record: CaseRecord; relatedSourceIds: string[] }[] = [];
 
   for (const c of bundle.cases) {
-    if (options.skipDuplicateCodes && existingCodes.has(c.caseCode.trim().toLowerCase())) {
+    const dup = findDuplicateCase(c, snap.cases);
+    if (dup && options.duplicateStrategy === 'skip') {
+      if (c.sourceId) sourceToCaseId.set(c.sourceId, dup.id);
       skippedCases += 1;
       continue;
     }
-    const targetNbId =
-      (c.notebookName.trim() ? nbNameToId.get(c.notebookName.trim()) : undefined) ?? defaultNbId;
-    const caseId = genId('case');
 
-    newCases.push({
+    let targetNbId: string;
+    if (options.target.mode === 'notebook') {
+      targetNbId = options.target.notebookId;
+    } else if (c.notebookName.trim()) {
+      targetNbId = ensureNotebook(c.notebookName);
+    } else {
+      if (!defaultNbId) defaultNbId = ensureNotebook('預設記事本');
+      targetNbId = defaultNbId;
+    }
+
+    let caseId: string;
+    if (dup && options.duplicateStrategy === 'overwrite' && !handledExisting.has(dup.id)) {
+      caseId = dup.id;
+      handledExisting.add(dup.id);
+      ops.push(...childDeleteOps(snap, new Set([dup.id])));
+      overwrittenCases += 1;
+    } else {
+      caseId = c.sourceId && !usedCaseIds.has(c.sourceId) ? c.sourceId : genId('case');
+      importedCases += 1;
+    }
+    usedCaseIds.add(caseId);
+    if (c.sourceId) sourceToCaseId.set(c.sourceId, caseId);
+
+    const status = c.status;
+    const record: CaseRecord = {
       id: caseId,
       ownerId: 'local',
       notebookId: targetNbId,
@@ -801,75 +753,129 @@ export async function importWorkspaceBundle(
       title: clampStr(c.title, SCHEMA_LIMITS.CASE_TITLE_MAX),
       customerIssue: c.customerIssue.slice(0, SCHEMA_LIMITS.CUSTOMER_ISSUE_MAX),
       content: c.content.slice(0, SCHEMA_LIMITS.CASE_CONTENT_MAX),
-      status: c.status,
+      status,
       priority: c.priority,
       tags: c.tags
         .map((t) => clampStr(t, SCHEMA_LIMITS.CASE_TAG_LEN_MAX))
         .filter(Boolean)
         .slice(0, SCHEMA_LIMITS.CASE_TAGS_MAX),
-      createdAt: now,
-      updatedAt: now,
-      archivedAt: c.status === 'archived' ? now : null,
-      deletedAt: c.status === 'trashed' ? now : null,
-    });
-    existingCodes.add(c.caseCode.trim().toLowerCase());
+      createdAt: c.createdAt ?? now,
+      updatedAt: c.updatedAt ?? now,
+      archivedAt: status === 'archived' ? c.archivedAt ?? c.updatedAt ?? now : null,
+      deletedAt: status === 'trashed' ? c.deletedAt ?? now : null,
+      ...(c.pinned ? { pinned: true } : {}),
+      ...(status === 'trashed'
+        ? { previousStatus: c.previousStatus === 'archived' ? 'archived' : 'pending' }
+        : {}),
+    };
+    ops.push(put(STORES.cases, record));
+    importedRecords.push({ record, relatedSourceIds: c.relatedSourceIds ?? [] });
 
     c.tasks.forEach((t, idx) => {
-      newTasks.push({
+      const task: CaseTask = {
         id: genId('task'),
         ownerId: 'local',
         caseId,
         title: clampStr(t.title, SCHEMA_LIMITS.TASK_TITLE_MAX),
         completed: t.completed,
-        sortOrder: (idx + 1) * 10,
-        createdAt: now,
-        updatedAt: now,
-      });
+        sortOrder: t.sortOrder ?? (idx + 1) * 10,
+        createdAt: t.createdAt ?? now,
+        updatedAt: t.updatedAt ?? now,
+      };
+      ops.push(put(STORES.tasks, task));
     });
 
     c.links.forEach((l) => {
-      newLinks.push({
+      const link: CaseLink = {
         id: genId('link'),
         ownerId: 'local',
         caseId,
         label: clampStr(l.label, SCHEMA_LIMITS.LINK_LABEL_MAX) || l.url.slice(0, 60),
         url: l.url.slice(0, SCHEMA_LIMITS.LINK_URL_MAX),
-        createdAt: now,
-        updatedAt: now,
-      });
+        createdAt: l.createdAt ?? now,
+        updatedAt: l.createdAt ?? now,
+      };
+      ops.push(put(STORES.caseLinks, link));
     });
 
-    (c.media ?? []).forEach((m) => {
-      newMedia.push({
+    c.media.forEach((m) => {
+      const media: CaseMedia = {
         id: genId('media'),
         ownerId: 'local',
         caseId,
         caption: clampStr(m.caption, SCHEMA_LIMITS.MEDIA_CAPTION_MAX),
         src: m.src.slice(0, SCHEMA_LIMITS.MEDIA_SRC_MAX),
-        createdAt: now,
-        updatedAt: now,
-      });
+        createdAt: m.createdAt ?? now,
+        updatedAt: m.createdAt ?? now,
+      };
+      ops.push(put(STORES.caseMedia, media));
     });
   }
 
-  const db = await openWorkspaceDb();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(
-      [STORES.notebooks, STORES.cases, STORES.tasks, STORES.caseLinks, STORES.caseMedia],
-      'readwrite'
-    );
-    for (const nb of newNotebooks) tx.objectStore(STORES.notebooks).put(nb);
-    for (const cs of newCases) tx.objectStore(STORES.cases).put(cs);
-    for (const t of newTasks) tx.objectStore(STORES.tasks).put(t);
-    for (const l of newLinks) tx.objectStore(STORES.caseLinks).put(l);
-    for (const m of newMedia) tx.objectStore(STORES.caseMedia).put(m);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  for (const { record, relatedSourceIds } of importedRecords) {
+    const related = relatedSourceIds
+      .map((src) => sourceToCaseId.get(src) ?? (snap.cases.some((c) => c.id === src) ? src : null))
+      .filter((id): id is string => Boolean(id) && id !== record.id);
+    if (related.length > 0) record.relatedCaseIds = [...new Set(related)];
+  }
 
-  return {
-    importedCases: newCases.length,
-    skippedCases,
-    createdNotebooks,
-  };
+  await storage.batch(ops);
+  return { importedCases, overwrittenCases, skippedCases, createdNotebooks };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Related cases (相關案件)                                                    */
+/* -------------------------------------------------------------------------- */
+/** Ids related to `caseId` in either direction, existing cases only. */
+export function relatedCaseIdsOf(caseId: string, cases: CaseRecord[]): string[] {
+  const exists = new Set(cases.map((c) => c.id));
+  const self = cases.find((c) => c.id === caseId);
+  const ids = new Set<string>(self?.relatedCaseIds ?? []);
+  for (const c of cases) {
+    if (c.id !== caseId && c.relatedCaseIds?.includes(caseId)) ids.add(c.id);
+  }
+  ids.delete(caseId);
+  return [...ids].filter((id) => exists.has(id));
+}
+
+/** Links two cases as related. Returns the updated record of `caseId`. */
+export async function addRelatedCases(caseId: string, otherIds: string[]): Promise<CaseRecord | null> {
+  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
+  if (!existing) return null;
+  const current = existing.relatedCaseIds ?? [];
+  const next = [...new Set([...current, ...otherIds.filter((id) => id !== caseId)])];
+  if (next.length === current.length) return existing;
+  const record: CaseRecord = { ...existing, relatedCaseIds: next };
+  await putRecord(STORES.cases, record);
+  return record;
+}
+
+/** Pins / unpins a case. Not an edit of the case, so updatedAt stays. */
+export async function setCasePinned(caseId: string, pinned: boolean): Promise<CaseRecord | null> {
+  const existing = await getRecord<CaseRecord>(STORES.cases, caseId);
+  if (!existing) return null;
+  const record: CaseRecord = { ...existing };
+  if (pinned) record.pinned = true;
+  else delete record.pinned;
+  await putRecord(STORES.cases, record);
+  return record;
+}
+
+/** Removes the link between two cases (whichever side it is stored on). */
+export async function removeRelatedCase(caseId: string, otherId: string): Promise<CaseRecord[]> {
+  const ops: BatchOp[] = [];
+  const changed: CaseRecord[] = [];
+  for (const [a, b] of [
+    [caseId, otherId],
+    [otherId, caseId],
+  ]) {
+    const rec = await getRecord<CaseRecord>(STORES.cases, a);
+    if (rec?.relatedCaseIds?.includes(b)) {
+      const next = { ...rec, relatedCaseIds: rec.relatedCaseIds.filter((id) => id !== b) };
+      ops.push(put(STORES.cases, next));
+      changed.push(next);
+    }
+  }
+  if (ops.length > 0) await storage.batch(ops);
+  return changed;
 }
