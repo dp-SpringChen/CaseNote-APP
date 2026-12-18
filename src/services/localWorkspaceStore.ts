@@ -745,6 +745,8 @@ export async function importWorkspaceBundle(
     if (c.sourceId) sourceToCaseId.set(c.sourceId, caseId);
 
     const status = c.status;
+    const createdAt = c.createdAt ?? dup?.createdAt ?? now;
+    const updatedAt = c.updatedAt ?? dup?.updatedAt ?? createdAt;
     const record: CaseRecord = {
       id: caseId,
       ownerId: 'local',
@@ -759,9 +761,11 @@ export async function importWorkspaceBundle(
         .map((t) => clampStr(t, SCHEMA_LIMITS.CASE_TAG_LEN_MAX))
         .filter(Boolean)
         .slice(0, SCHEMA_LIMITS.CASE_TAGS_MAX),
-      createdAt: c.createdAt ?? now,
-      updatedAt: c.updatedAt ?? now,
-      archivedAt: status === 'archived' ? c.archivedAt ?? c.updatedAt ?? now : null,
+      // Import keeps the case's own times. When the file has none (older CSV /
+      // Markdown), a duplicate (overwrite or copy) keeps the existing case's times.
+      createdAt: createdAt,
+      updatedAt: updatedAt,
+      archivedAt: status === 'archived' ? c.archivedAt ?? dup?.archivedAt ?? updatedAt : null,
       deletedAt: status === 'trashed' ? c.deletedAt ?? now : null,
       ...(c.pinned ? { pinned: true } : {}),
       ...(status === 'trashed'

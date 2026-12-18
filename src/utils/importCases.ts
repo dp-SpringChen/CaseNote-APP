@@ -314,6 +314,8 @@ function parseCsvImport(text: string): ParsedImportBundle {
   const iPriority = colIdx(['優先層級', 'priority']);
   const iTags = colIdx(['標籤', 'tags']);
   const iContent = colIdx(['處理內容', 'content', '備註']);
+  const iCreated = colIdx(['立案時間', 'createdAt']);
+  const iUpdated = colIdx(['最後更新', 'updatedAt']);
 
   const cases: ImportedCaseSpec[] = rows.slice(1).map((r, idx) => ({
     caseCode: clamp(iCode >= 0 ? r[iCode] : '', SCHEMA_LIMITS.CASE_CODE_MAX) || `CSV-${idx + 1}`,
@@ -324,6 +326,8 @@ function parseCsvImport(text: string): ParsedImportBundle {
     priority: normalizePriority(iPriority >= 0 ? r[iPriority] : 'normal'),
     tags: sanitizeTags(iTags >= 0 ? r[iTags] : ''),
     content: (iContent >= 0 ? r[iContent] ?? '' : '').slice(0, SCHEMA_LIMITS.CASE_CONTENT_MAX),
+    createdAt: iCreated >= 0 ? parseTimestamp(r[iCreated]) : undefined,
+    updatedAt: iUpdated >= 0 ? parseTimestamp(r[iUpdated]) : undefined,
     tasks: [],
     links: [],
     media: [],
@@ -374,6 +378,11 @@ function parseMarkdownImport(filename: string, text: string): ParsedImportBundle
     if (tagsMatch && tagsMatch[1].trim() !== '無') {
       tags = sanitizeTags(tagsMatch[1]);
     }
+
+    const createdMatch = block.match(/-\s*\*\*立案時間\*\*[：:]\s*(.+)/);
+    const updatedMatch = block.match(/-\s*\*\*最後更新\*\*[：:]\s*(.+)/);
+    const createdAt = createdMatch ? parseTimestamp(createdMatch[1]) : undefined;
+    const updatedAt = updatedMatch ? parseTimestamp(updatedMatch[1]) : undefined;
 
     const extractSection = (heading: string): string => {
       const re = new RegExp(`###\\s*${heading}\\s*\\r?\\n([\\s\\S]*?)(?=\\n###\\s|$)`);
@@ -434,6 +443,8 @@ function parseMarkdownImport(filename: string, text: string): ParsedImportBundle
       priority,
       tags,
       content,
+      createdAt,
+      updatedAt,
       tasks,
       links,
       media: [],
